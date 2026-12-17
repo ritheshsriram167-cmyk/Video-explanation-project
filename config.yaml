@@ -84,7 +84,7 @@ serving:
     ctx_size: 8192
     n_gpu_layers_schedule: [99, 52, 36, 20]
     parallel: 1
-    flash_attn: "off"
+    flash_attn: "auto"
     download_mmproj: true
     offload_mmproj: false
   transformers_bnb:

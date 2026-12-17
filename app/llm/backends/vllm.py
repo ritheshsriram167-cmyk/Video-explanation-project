@@ -117,7 +117,7 @@ class VLLMBackend(LLMBackend):
                 [sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--help"],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=90,
                 check=False,
             )
             help_text = res.stdout + "\n" + res.stderr
@@ -128,6 +128,7 @@ class VLLMBackend(LLMBackend):
                 "--skip-mm-profiling",
                 "--limit-mm-per-prompt",
                 "--max-num-seqs",
+                "--max-num-batched-tokens",
             ):
                 if flag in help_text:
                     flags.add(flag)
@@ -221,6 +222,8 @@ class VLLMBackend(LLMBackend):
                         cmd.extend(["--limit-mm-per-prompt", '{"image":0,"video":0}'])
                 if "--max-num-seqs" in supported_flags:
                     cmd.extend(["--max-num-seqs", "4"])
+                if "--max-num-batched-tokens" in supported_flags:
+                    cmd.extend(["--max-num-batched-tokens", "2048"])
                 if cpu_offload > 0:
                     cmd.extend(["--cpu-offload-gb", str(cpu_offload)])
                 if qmethod and qmethod not in {"compressed-tensors"}:
@@ -239,6 +242,7 @@ class VLLMBackend(LLMBackend):
                 if tp_size > 1:
                     env["NCCL_P2P_DISABLE"] = "1"
                     env["NCCL_IB_DISABLE"] = "1"
+                    env["NCCL_SHM_DISABLE"] = "1"
                     env["NCCL_CUMEM_ENABLE"] = "0"
                     env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -280,8 +284,8 @@ class VLLMBackend(LLMBackend):
                 lower_tail = tail.lower()
                 if (
                     "compute capability" in lower_tail
-                    or "marlin" in lower_tail
-                    or "not supported" in lower_tail
+                    or "architecture" in lower_tail and "not supported" in lower_tail
+                    or "no module named" in lower_tail
                     or ("bfloat16" in lower_tail and ("error" in lower_tail or "exception" in lower_tail))
                 ):
                     break

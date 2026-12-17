@@ -126,3 +126,20 @@ def test_end_to_end_mock_render_if_manim_present(tmp_path: Path, monkeypatch: py
         assert str(outcome.final_video_path).startswith(str(tmp_path))
     finally:
         mgr.stop()
+
+
+def test_lint_wrapper_formats_and_parses_cleanly(tmp_path: Path) -> None:
+    import ast
+    from app.pipeline.lint import build_lint_wrapped_source
+
+    sample = (
+        "from manim import *\n\n"
+        "class Scene1(Scene):\n"
+        "    def construct(self):\n"
+        "        self.play(FadeIn(Text('Hi')))\n"
+        "        self.wait(0.5)\n"
+    )
+    wrapped, cls_name = build_lint_wrapped_source(sample, "Scene1", tmp_path / "lint_warnings.json")
+    assert cls_name == "LintScene1"
+    assert "{fw:.2f}" in wrapped and "{fh:.2f}" in wrapped
+    ast.parse(wrapped)

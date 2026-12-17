@@ -238,8 +238,15 @@ class LLMClient:
         )
 
     def benchmark_tokens_per_sec(self) -> ChatResult:
-        """Send a short health-check prompt and return speed telemetry."""
+        """Warm up kernel caches once, then send a concise probe for steady-state tok/s."""
         self.check_models()
+        self.chat(
+            [{"role": "user", "content": "Say OK."}],
+            enable_thinking=False,
+            temperature=0.0,
+            max_tokens=8,
+            stream=False,
+        )
         return self.chat(
             [
                 {"role": "system", "content": "You are concise."},

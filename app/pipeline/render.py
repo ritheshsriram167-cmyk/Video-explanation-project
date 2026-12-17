@@ -127,8 +127,11 @@ def render_scene_subprocess(
     env["TMP"] = str(work_dir)
     # Keep Manim rendering strictly on CPU so GPUs belong exclusively to the LLM
     env["CUDA_VISIBLE_DEVICES"] = ""
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
 
-    preexec = make_preexec_limits(memory_limit_mb=4096, cpu_seconds=timeout_seconds)
+    preexec = make_preexec_limits(memory_limit_mb=6144, cpu_seconds=timeout_seconds)
     proc = subprocess.Popen(
         cmd,
         cwd=str(work_dir),
@@ -173,7 +176,7 @@ def render_scene_subprocess(
                     + "\n".join("".join(stderr_chunks).splitlines()[-30:]),
                 )
 
-    if proc.returncode == 0 and not stdout_chunks and not stderr_chunks:
+    if not stdout_chunks and not stderr_chunks:
         out, err = proc.communicate()
         stdout_chunks.append(out or "")
         stderr_chunks.append(err or "")

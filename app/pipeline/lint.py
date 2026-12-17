@@ -46,7 +46,7 @@ class Lint{CLASS_NAME}({CLASS_NAME}):
                 continue
             x0, y0, x1, y1 = b
             if x0 < -fw or x1 > fw or y0 < -fh or y1 > fh:
-                msg = f"Layout warning: Mobject {{type(mob).__name__}} exceeds 0.5-unit safe frame margin (x=[{{x0:.2f}}, {{x1:.2f}}] limit +-{fw:.2f}, y=[{{y0:.2f}}, {{y1:.2f}}] limit +-{fh:.2f})."
+                msg = f"Layout warning: Mobject {{type(mob).__name__}} exceeds 0.5-unit safe frame margin (x=[{{x0:.2f}}, {{x1:.2f}}] limit +-{{fw:.2f}}, y=[{{y0:.2f}}, {{y1:.2f}}] limit +-{{fh:.2f}})."
                 if msg not in seen:
                     seen.add(msg)
                     warnings.append(msg)

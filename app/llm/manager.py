@@ -51,14 +51,25 @@ class LLMManager:
         order = ["mock"] if self.config.mock_llm else list(self.config.backend_priority)
         reasons: list[str] = []
 
-        for backend_name in order:
+        for idx, backend_name in enumerate(order):
             logger.info("Trying LLM backend: %s", backend_name)
             backend = self._build_backend(backend_name)
+            has_fallback = idx < len(order) - 1
             try:
                 backend.start()
-                self.backend = backend
                 self.client.set_model_name(backend.served_model_id or self.config.model_id)
                 bench = self.client.benchmark_tokens_per_sec()
+                if (
+                    backend_name == "llamacpp"
+                    and has_fallback
+                    and not self.config.mock_llm
+                    and bench.tokens_per_second < 0.75
+                ):
+                    raise BackendStartupError(
+                        f"llamacpp throughput too low ({bench.tokens_per_second:.2f} tok/s < 0.75 tok/s); "
+                        "falling back to next backend."
+                    )
+                self.backend = backend
                 self.status = BackendStatus(
                     active_backend=backend.name,
                     served_model_id=self.client.model_name,

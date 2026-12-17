@@ -297,7 +297,9 @@ class LlamaCppBackend(LLMBackend):
         if not gpus:
             ngl_schedule = [0]
 
+        threads = str(min(os.cpu_count() or 2, 4))
         errors: list[str] = []
+        cuda_checked = False
         for ngl in ngl_schedule:
             cmd = [
                 str(server_bin),
@@ -309,10 +311,12 @@ class LlamaCppBackend(LLMBackend):
                 str(self.config.llm_port),
                 "-c",
                 str(ctx_size),
+                "-t",
+                threads,
                 "-ngl",
                 str(ngl),
                 "-fa",
-                str(lcfg.get("flash_attn", "off")),
+                str(lcfg.get("flash_attn", "auto")),
                 "-np",
                 str(parallel),
                 "--jinja",
@@ -330,6 +334,10 @@ class LlamaCppBackend(LLMBackend):
 
             env = os.environ.copy()
             env.update(self.config.extra_env)
+            cuda_cache = self.config.paths.tools / "cuda_cache"
+            cuda_cache.mkdir(parents=True, exist_ok=True)
+            env["CUDA_CACHE_PATH"] = str(cuda_cache)
+            env["CUDA_CACHE_MAXSIZE"] = "2147483648"
             # Ensure shared libs extracted anywhere under llama.cpp are discoverable
             lib_dirs = {str(server_bin.parent)}
             llama_root = self.config.paths.tools / "llama.cpp"
@@ -337,6 +345,29 @@ class LlamaCppBackend(LLMBackend):
                 for so in llama_root.rglob("*.so*"):
                     lib_dirs.add(str(so.parent))
             env["LD_LIBRARY_PATH"] = ":".join(sorted(lib_dirs) + [env.get("LD_LIBRARY_PATH", "")]).rstrip(":")
+
+            if gpus and ngl > 0 and not cuda_checked:
+                cuda_checked = True
+                try:
+                    dev_res = subprocess.run(
+                        [str(server_bin), "--list-devices"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    dev_out = (dev_res.stdout + "\n" + dev_res.stderr).strip()
+                    if dev_res.returncode == 0:
+                        logger.info("llama-server devices: %s", " | ".join(ln.strip() for ln in dev_out.splitlines() if ln.strip()))
+                        if "cuda" not in dev_out.lower():
+                            raise BackendStartupError(
+                                f"llama-server --list-devices found no CUDA devices ({dev_out}); skipping CPU-only run."
+                            )
+                except BackendStartupError:
+                    raise
+                except Exception as exc:
+                    logger.debug("llama-server --list-devices check skipped: %s", exc)
 
             logger.info("Starting llama-server (ngl=%s, split=%s, model=%s)...", ngl, tensor_split, model_path.name)
             with self.log_path.open("w", encoding="utf-8") as log_fh:
