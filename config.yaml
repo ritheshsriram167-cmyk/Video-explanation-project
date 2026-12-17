@@ -1,0 +1,130 @@
+# Qwen3.8 Explainer Video Generator Configuration
+# All large downloads, caches, scratch media, prompts, and generated videos
+# are directed into Kaggle temporary space (/kaggle/temp) by default.
+
+app:
+  name: "Qwen3.8 Explainer Studio"
+  host: "0.0.0.0"
+  ui_port: 7860
+  llm_port: 8000
+  share_gradio: true
+  cloudflared_fallback: true
+  mock_llm: false
+
+storage:
+  # Priority order for temp root when TEMP_ROOT env var is not set:
+  # /kaggle/temp (Kaggle temporary disk, ~60-90 GB, keeps /kaggle/working clean)
+  # -> /tmp (Linux fallback) -> ./temp_workspace (local Windows/macOS dev)
+  temp_root_candidates:
+    - "/kaggle/temp"
+    - "/tmp"
+  namespace: "explainer"
+  # Subdirectories inside <temp_root>/<namespace>/
+  hf_cache_subdir: "hf"
+  tools_subdir: "tools"
+  scratch_subdir: "scratch"
+  videos_subdir: "videos"
+  exports_subdir: "exports"
+  offload_subdir: "offload"
+  pip_cache_subdir: "pip_cache"
+  uv_cache_subdir: "uv_cache"
+  # Retention limits inside temp storage
+  max_videos: 20
+  max_storage_gb: 6.0
+
+model:
+  # Verified official Hugging Face checkpoint (dense 27B VLM, Apache 2.0, hybrid Gated DeltaNet)
+  # Override at runtime via env var MODEL_ID or local Kaggle Dataset via MODEL_LOCAL_PATH.
+  id: "Qwen/Qwen3.8-27B"
+  local_path: ""
+  # Verified 4-bit community builds for T4 x2 (compute capability 7.5, float16 only)
+  awq_id: "cyankiwi/Qwen3.8-27B-AWQ-INT4"
+  awq_fallback_ids:
+    - "soyrsoyr/Qwen3.8-27B-W4A16-AWQ-GPTQ"
+    - "avyukth/Qwen3.8-27B-AWQ-INT4"
+    - "Ar4ikov/Qwen3.8-27B-AWQ-W4A16-ASYM"
+  gguf_id: "unsloth/Qwen3.8-27B-GGUF"
+  gguf_file: "Qwen3.8-27B-UD-Q4_K_M.gguf"
+  gguf_mmproj_file: "mmproj-F16.gguf"
+  gguf_fallback_id: "Abiray/Qwen3.8-27B-Q4_K_M-GGUF"
+  gguf_fallback_file: "Qwen3.8-27B-Q4_K_M.gguf"
+  bnb_id: "unsloth/Qwen3.8-27B-unsloth-bnb-4bit"
+  # Thinking toggle: planner reasons deeply; writer/fixer skip thinking for speed
+  planner_enable_thinking: true
+  planner_reasoning_effort: "medium"
+  writer_enable_thinking: false
+  fixer_enable_thinking: false
+  max_tokens_planner: 3072
+  max_tokens_writer: 4096
+  max_tokens_fixer: 4096
+  temperature_planner: 0.4
+  temperature_writer: 0.2
+  temperature_fixer: 0.15
+
+serving:
+  # Auto-selected in order; failures are logged and fall back automatically
+  backend_priority:
+    - "vllm"
+    - "llamacpp"
+    - "transformers_bnb"
+  min_vllm_version: "0.17.0"
+  context_length: 8192
+  vllm:
+    tensor_parallel_size: 2
+    dtype: "float16"
+    gpu_memory_utilization: 0.88
+    max_model_len: 8192
+    enable_prefix_caching: true
+    enforce_eager: true
+    cpu_offload_gb_fallback: 8
+    reasoning_parser: "qwen3"
+  llamacpp:
+    tensor_split: "1,1"
+    split_mode: "row"
+    ctx_size: 8192
+    n_gpu_layers_schedule: [99, 52, 36, 20]
+    parallel: 1
+    flash_attn: "off"
+    download_mmproj: true
+    offload_mmproj: false
+  transformers_bnb:
+    max_memory_per_gpu: "13GiB"
+    max_memory_cpu: "24GiB"
+    compute_dtype: "float16"
+    quant_type: "nf4"
+    double_quant: true
+  health_timeout_seconds: 600
+  request_timeout_seconds: 240
+
+pipeline:
+  default_target_length_seconds: 60
+  default_quality: "720p30"
+  default_style: "Midnight"
+  default_audience: "intermediate"
+  default_max_fix_attempts: 4
+  simplify_after_failures: 2
+  draft_render_timeout_seconds: 120
+  final_render_timeout_seconds: 240
+  max_parallel_renders: 4
+  enable_layout_lint: true
+  enable_vision_review: false
+  vision_sample_frames: 3
+  subtitles_burn_in: true
+
+tts:
+  enabled_by_default: true
+  engine: "kokoro_onnx"
+  default_voice: "af_heart"
+  available_voices:
+    - "af_heart"
+    - "af_bella"
+    - "af_sarah"
+    - "af_sky"
+    - "am_adam"
+    - "am_michael"
+    - "bf_emma"
+    - "bm_george"
+  kokoro_model_url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
+  kokoro_voices_url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
+  tempo_min: 0.9
+  tempo_max: 1.1

@@ -1,0 +1,317 @@
+"""llama.cpp server backend (GGUF Q4_K_M split across 2x T4 with progressive CPU offload)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from app.config import AppConfig
+from app.llm.backends.base import (
+    BackendStartupError,
+    LLMBackend,
+    detect_gpus,
+    wait_for_server_ready,
+)
+
+logger = logging.getLogger("explainer.llm.llamacpp")
+
+
+def _find_llama_server(tools_dir: Path) -> Path | None:
+    which_bin = shutil.which("llama-server")
+    if which_bin:
+        return Path(which_bin)
+    candidates = [
+        tools_dir / "llama.cpp" / "bin" / "llama-server",
+        tools_dir / "llama.cpp" / "llama-server",
+        tools_dir / "llama.cpp-src" / "build" / "bin" / "llama-server",
+    ]
+    for c in candidates:
+        if c.exists() and os.access(c, os.X_OK):
+            return c
+    for found in (tools_dir / "llama.cpp").rglob("llama-server"):
+        if found.is_file() and os.access(found, os.X_OK):
+            return found
+    return None
+
+
+def _ensure_llama_server(tools_dir: Path) -> Path:
+    """Locate, download prebuilt CUDA tarball, or compile llama-server in temp tools/."""
+    existing = _find_llama_server(tools_dir)
+    if existing:
+        return existing
+
+    llama_dir = tools_dir / "llama.cpp"
+    llama_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Try downloading official ggml-org/llama.cpp Ubuntu CUDA tarball
+    try:
+        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            rel = client.get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+            if rel.status_code == 200:
+                assets = rel.json().get("assets", [])
+                cuda_asset = None
+                for a in assets:
+                    name = str(a.get("name", "")).lower()
+                    if "ubuntu" in name and "cuda" in name and "x64" in name and name.endswith(".tar.gz"):
+                        cuda_asset = a.get("browser_download_url")
+                        break
+                if cuda_asset:
+                    tar_path = tools_dir / "llama-cuda.tar.gz"
+                    logger.info("Downloading prebuilt llama.cpp CUDA release: %s", cuda_asset)
+                    with client.stream("GET", cuda_asset, timeout=180.0) as dl:
+                        dl.raise_for_status()
+                        with tar_path.open("wb") as out_fh:
+                            for chunk in dl.iter_bytes(chunk_size=1024 * 1024):
+                                out_fh.write(chunk)
+                    with tarfile.open(tar_path, "r:gz") as tf:
+                        tf.extractall(llama_dir)
+                    tar_path.unlink(missing_ok=True)
+                    found = _find_llama_server(tools_dir)
+                    if found:
+                        return found
+    except Exception as exc:
+        logger.warning("Prebuilt llama.cpp CUDA download failed (%s); trying source build.", exc)
+
+    # 2. Fallback: compile llama.cpp with CUDA SM 7.5 inside temp tools/
+    src_dir = tools_dir / "llama.cpp-src"
+    if not src_dir.exists():
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(src_dir)],
+            check=True,
+            timeout=300,
+        )
+    build_dir = src_dir / "build"
+    subprocess.run(
+        [
+            "cmake",
+            "-S",
+            str(src_dir),
+            "-B",
+            str(build_dir),
+            "-DGGML_CUDA=ON",
+            "-DCMAKE_CUDA_ARCHITECTURES=75",
+            "-DLLAMA_CURL=OFF",
+        ],
+        check=True,
+        timeout=300,
+    )
+    jobs = str(min(os.cpu_count() or 4, 4))
+    subprocess.run(
+        ["cmake", "--build", str(build_dir), "--target", "llama-server", "-j", jobs],
+        check=True,
+        timeout=900,
+    )
+    built = _find_llama_server(tools_dir)
+    if not built:
+        raise BackendStartupError("Failed to locate llama-server after download/build.")
+    return built
+
+
+def _find_gguf_in_dir(root: Path, preferred_filename: str | None = None) -> tuple[Path | None, Path | None]:
+    if not root.exists():
+        return None, None
+    ggufs = [p for p in root.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower()]
+    mmprojs = [p for p in root.rglob("*.gguf") if p.is_file() and "mmproj" in p.name.lower()]
+    chosen: Path | None = None
+    if preferred_filename:
+        for g in ggufs:
+            if g.name == preferred_filename:
+                chosen = g
+                break
+    if chosen is None and ggufs:
+        for g in ggufs:
+            if "q4_k_m" in g.name.lower():
+                chosen = g
+                break
+        if chosen is None:
+            chosen = sorted(ggufs, key=lambda p: p.stat().st_size, reverse=True)[0]
+    mmproj: Path | None = None
+    for m in mmprojs:
+        if "f16" in m.name.lower():
+            mmproj = m
+            break
+    if mmproj is None and mmprojs:
+        mmproj = mmprojs[0]
+    return chosen, mmproj
+
+
+class LlamaCppBackend(LLMBackend):
+    """Serve GGUF Q4_K_M across 2x T4 via llama-server with progressive CPU offload."""
+
+    name = "llamacpp"
+
+    def __init__(self, config: AppConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.proc: subprocess.Popen[Any] | None = None
+        self.log_path = config.paths.logs / "llamacpp_server.log"
+
+    def _resolve_gguf_files(self) -> tuple[Path, Path | None]:
+        # 1. Check MODEL_LOCAL_PATH first
+        if self.config.model_local_path:
+            local_p = Path(self.config.model_local_path)
+            if local_p.is_file() and local_p.suffix == ".gguf":
+                return local_p, None
+            if local_p.is_dir():
+                g, m = _find_gguf_in_dir(local_p, self.config.gguf_file)
+                if g:
+                    return g, m
+
+        # 2. Check cached GGUF in temp hf_cache
+        g, m = _find_gguf_in_dir(self.config.paths.hf_cache, self.config.gguf_file)
+        if g:
+            return g, m
+
+        # 3. Download GGUF Q4_K_M into temp hf_cache
+        from huggingface_hub import hf_hub_download, list_repo_files
+
+        candidates = [
+            (self.config.gguf_id, self.config.gguf_file),
+            (self.config.gguf_fallback_id, self.config.gguf_fallback_file),
+        ]
+        # If MODEL_ID was explicitly pointed to a GGUF repo, try it first
+        if "gguf" in self.config.model_id.lower():
+            candidates.insert(0, (self.config.model_id, self.config.gguf_file))
+
+        lcfg = self.config.serving.get("llamacpp", {})
+        want_mmproj = bool(self.config.pipeline.get("enable_vision_review", False)) and bool(
+            lcfg.get("download_mmproj", True)
+        )
+
+        last_err: Exception | None = None
+        for repo_id, fname in candidates:
+            try:
+                repo_files = list_repo_files(repo_id=repo_id)
+                gguf_files = [f for f in repo_files if f.lower().endswith(".gguf") and "mmproj" not in f.lower()]
+                if fname not in repo_files and gguf_files:
+                    q4 = [f for f in gguf_files if "q4_k_m" in f.lower()]
+                    fname = q4[0] if q4 else gguf_files[0]
+
+                logger.info("Downloading GGUF %s / %s into %s...", repo_id, fname, self.config.paths.hf_cache)
+                model_path = Path(
+                    hf_hub_download(
+                        repo_id=repo_id,
+                        filename=fname,
+                        cache_dir=str(self.config.paths.hf_cache / "hub"),
+                    )
+                )
+                mmproj_path: Path | None = None
+                if want_mmproj:
+                    mmproj_candidates = [f for f in repo_files if "mmproj" in f.lower() and f.lower().endswith(".gguf")]
+                    mm_name = self.config.gguf_mmproj_file
+                    if mm_name not in repo_files and mmproj_candidates:
+                        f16 = [f for f in mmproj_candidates if "f16" in f.lower()]
+                        mm_name = f16[0] if f16 else mmproj_candidates[0]
+                    if mm_name in repo_files:
+                        try:
+                            mmproj_path = Path(
+                                hf_hub_download(
+                                    repo_id=repo_id,
+                                    filename=mm_name,
+                                    cache_dir=str(self.config.paths.hf_cache / "hub"),
+                                )
+                            )
+                        except Exception as exc:
+                            logger.warning("Optional mmproj download skipped: %s", exc)
+                return model_path, mmproj_path
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Failed downloading GGUF %s/%s: %s", repo_id, fname, exc)
+
+        raise BackendStartupError(f"Could not download any GGUF Q4_K_M build: {last_err}")
+
+    def start(self) -> None:
+        try:
+            server_bin = _ensure_llama_server(self.config.paths.tools)
+        except Exception as exc:
+            raise BackendStartupError(f"llama-server setup failed: {exc}") from exc
+
+        model_path, mmproj_path = self._resolve_gguf_files()
+        gpus = detect_gpus()
+        lcfg = self.config.serving.get("llamacpp", {})
+        ctx_size = int(lcfg.get("ctx_size", self.config.context_length))
+        tensor_split = str(lcfg.get("tensor_split", "1,1"))
+        split_mode = str(lcfg.get("split_mode", "row"))
+        parallel = int(lcfg.get("parallel", 1))
+        ngl_schedule = [int(x) for x in lcfg.get("n_gpu_layers_schedule", [99, 52, 36, 20])]
+        if not gpus:
+            ngl_schedule = [0]
+
+        errors: list[str] = []
+        for ngl in ngl_schedule:
+            cmd = [
+                str(server_bin),
+                "-m",
+                str(model_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.config.llm_port),
+                "-c",
+                str(ctx_size),
+                "-ngl",
+                str(ngl),
+                "-np",
+                str(parallel),
+                "--jinja",
+                "--reasoning-format",
+                "auto",
+                "--alias",
+                self.config.model_id,
+            ]
+            if len(gpus) >= 2 and ngl > 0:
+                cmd.extend(["--tensor-split", tensor_split, "-sm", split_mode])
+            if mmproj_path and mmproj_path.exists():
+                cmd.extend(["--mmproj", str(mmproj_path)])
+                if not lcfg.get("offload_mmproj", False):
+                    cmd.append("--no-mmproj-offload")
+
+            env = os.environ.copy()
+            env.update(self.config.extra_env)
+            # Ensure shared libs extracted alongside llama-server are discoverable
+            bin_dir = str(server_bin.parent)
+            env["LD_LIBRARY_PATH"] = f"{bin_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+            logger.info("Starting llama-server (ngl=%s, split=%s, model=%s)...", ngl, tensor_split, model_path.name)
+            with self.log_path.open("w", encoding="utf-8") as log_fh:
+                self.proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+
+            ready = wait_for_server_ready(
+                self.config.llm_base_url,
+                timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 600)),
+                proc=self.proc,
+            )
+            if ready:
+                self.served_model_id = self.config.model_id
+                self.supports_vision = mmproj_path is not None and mmproj_path.exists()
+                self.details = f"llama.cpp | {model_path.name} | ngl={ngl} | split={tensor_split}"
+                logger.info("llama-server ready: %s", self.details)
+                return
+
+            tail = "\n".join(
+                self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            )
+            self.stop()
+            errors.append(f"ngl={ngl} failed:\n{tail}")
+            logger.warning("llama-server failed with ngl=%s; trying lower GPU offload.", ngl)
+
+        raise BackendStartupError("llama-server failed across all offload levels:\n" + "\n".join(errors[-1:]))
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None

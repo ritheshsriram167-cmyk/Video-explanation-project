@@ -1,0 +1,52 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model weights, caches, and temp runtime data (never commit!)
+*.gguf
+*.safetensors
+*.bin
+*.onnx
+*.pt
+*.pth
+temp_data/
+temp_workspace/
+outputs/
+media/
+logs/
+*.log
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.mp3
+*.srt
+*.zip
+
+# Secrets & local overrides
+.env
+.env.*
+secrets/
+*.pem
+*.key
+huggingface_token*
+hf_token*
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
