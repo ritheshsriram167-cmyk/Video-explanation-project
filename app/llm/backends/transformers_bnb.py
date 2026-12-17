@@ -73,8 +73,10 @@ class TransformersBnbBackend(LLMBackend):
 
         ready = wait_for_server_ready(
             self.config.llm_base_url,
-            timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 600)),
+            timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 240)),
             proc=self.proc,
+            log_path=self.log_path,
+            log_prefix="[bnb]",
         )
         if not ready:
             tail = "\n".join(
@@ -216,16 +218,23 @@ def _run_server_cli() -> None:
             )
 
         inputs = tokenizer(prompt_text, return_tensors="pt")
-        target_dev = model.device if hasattr(model, "device") else ("cuda:0" if n_gpus > 0 else "cpu")
+        try:
+            target_dev = model.get_input_embeddings().weight.device
+        except Exception:
+            target_dev = model.device if hasattr(model, "device") else ("cuda:0" if n_gpus > 0 else "cpu")
+        if str(target_dev) == "meta":
+            target_dev = "cuda:0" if n_gpus > 0 else "cpu"
         inputs = {k: v.to(target_dev) for k, v in inputs.items()}
 
+        do_sample = temperature > 0.01
         gen_kwargs: dict[str, Any] = {
             **inputs,
             "max_new_tokens": max_tokens,
-            "do_sample": temperature > 0.01,
-            "temperature": max(temperature, 1e-4),
+            "do_sample": do_sample,
             "pad_token_id": tokenizer.eos_token_id,
         }
+        if do_sample:
+            gen_kwargs["temperature"] = temperature
 
         if not stream:
             with torch.inference_mode():

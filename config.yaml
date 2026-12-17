@@ -80,7 +80,7 @@ serving:
     reasoning_parser: "qwen3"
   llamacpp:
     tensor_split: "1,1"
-    split_mode: "row"
+    split_mode: "layer"
     ctx_size: 8192
     n_gpu_layers_schedule: [99, 52, 36, 20]
     parallel: 1
@@ -93,7 +93,7 @@ serving:
     compute_dtype: "float16"
     quant_type: "nf4"
     double_quant: true
-  health_timeout_seconds: 600
+  health_timeout_seconds: 240
   request_timeout_seconds: 240
 
 pipeline:

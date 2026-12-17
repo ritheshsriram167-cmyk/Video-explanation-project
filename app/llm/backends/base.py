@@ -7,6 +7,7 @@ import subprocess
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -69,18 +70,40 @@ def detect_gpus() -> list[GPUInfo]:
 
 def wait_for_server_ready(
     base_url: str,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 240,
     proc: subprocess.Popen[Any] | None = None,
     poll_interval: float = 2.0,
+    log_path: Path | None = None,
+    log_prefix: str = "[llm]",
 ) -> bool:
-    """Poll OpenAI /v1/models (and /health) until server responds 200 or process exits."""
+    """Poll OpenAI /v1/models (and /health), streaming server log tail while waiting."""
     deadline = time.monotonic() + timeout_seconds
     models_url = f"{base_url.rstrip('/')}/models"
     root_health = base_url.rstrip("/").removesuffix("/v1") + "/health"
+    log_pos = 0
+    last_heartbeat = time.monotonic()
+
+    def _flush_log() -> None:
+        nonlocal log_pos
+        if log_path is None or not log_path.exists():
+            return
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(log_pos)
+                chunk = fh.read()
+                log_pos = fh.tell()
+            for ln in chunk.splitlines():
+                stripped = ln.strip()
+                if stripped:
+                    logger.info("%s %s", log_prefix, stripped[-220:])
+        except OSError:
+            pass
 
     with httpx.Client(timeout=5.0) as client:
         while time.monotonic() < deadline:
+            _flush_log()
             if proc is not None and proc.poll() is not None:
+                _flush_log()
                 return False
             for url in (models_url, root_health):
                 try:
@@ -88,13 +111,18 @@ def wait_for_server_ready(
                     if resp.status_code == 200:
                         if url == models_url:
                             return True
-                        # /health 200 -> also verify /v1/models responds
                         m_resp = client.get(models_url)
                         if m_resp.status_code == 200:
                             return True
                 except Exception:
                     pass
+            now = time.monotonic()
+            if now - last_heartbeat >= 20.0:
+                remaining = max(0, int(deadline - now))
+                logger.info("%s Still initializing server (%ds timeout remaining)...", log_prefix, remaining)
+                last_heartbeat = now
             time.sleep(poll_interval)
+    _flush_log()
     return False
 
 

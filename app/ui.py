@@ -125,8 +125,10 @@ def _build_header_html(
     config: AppConfig,
     llm_manager: LLMManager,
     public_url: str = "",
+    startup_state: dict[str, Any] | None = None,
 ) -> str:
     status = llm_manager.status
+    st = startup_state or {"ready": True, "phase": "Ready", "error": ""}
     gpus = detect_gpus()
     if gpus:
         vram_text = " | ".join(
@@ -143,6 +145,13 @@ def _build_header_html(
         else ""
     )
 
+    if st.get("error"):
+        backend_badge = f'<span class="status-badge" style="border-color:#EF4444;color:#FECACA;"><strong>Backend Error:</strong> {html.escape(str(st["error"])[:90])}</span>'
+    elif not st.get("ready", True):
+        backend_badge = f'<span class="status-badge" style="border-color:#FACC15;"><strong>Backend:</strong> Initializing ({html.escape(str(st.get("phase", "Loading")))})</span>'
+    else:
+        backend_badge = f'<span class="status-badge"><strong>Backend:</strong> {html.escape(status.active_backend)} ({status.tokens_per_second:.1f} tok/s)</span>'
+
     return f"""
     <div class="header-bar">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
@@ -155,7 +164,8 @@ def _build_header_html(
       </div>
       <div class="badge-row">
         <span class="status-badge"><strong>Model:</strong> {html.escape(status.served_model_id or config.model_id)}</span>
-        <span class="status-badge"><strong>Backend:</strong> {html.escape(status.active_backend)} ({status.tokens_per_second:.1f} tok/s)</span>
+        {backend_badge}
+        <span class="status-badge"><strong>Ports:</strong> UI :{config.ui_port} &middot; LLM :{config.llm_port}</span>
         <span class="status-badge"><strong>VRAM:</strong> {html.escape(vram_text)}</span>
         <span class="status-badge"><strong>Temp Space ({html.escape(temp_label)}):</strong> {human_bytes(report.disk_free_bytes)} free &middot; {report.videos_count} video(s)</span>
         <span class="status-badge"><strong>Working Dir:</strong> {human_bytes(report.working_used_bytes)} used</span>
@@ -273,9 +283,11 @@ def create_ui(
     llm_manager: LLMManager,
     orchestrator: ExplainerOrchestrator,
     public_url_holder: dict[str, str] | None = None,
+    startup_state: dict[str, Any] | None = None,
 ) -> tuple[gr.Blocks, dict[str, Any]]:
     """Build the Gradio Blocks app and return (demo, launch_style_kwargs)."""
     public_url_holder = public_url_holder or {"url": ""}
+    startup_state = startup_state if startup_state is not None else {"ready": True, "phase": "Ready", "error": ""}
     dark_theme = gr.themes.Base(
         primary_hue="blue",
         secondary_hue="emerald",
@@ -301,7 +313,7 @@ def create_ui(
     default_voice = str(config.tts.get("default_voice", voices[0]))
 
     with gr.Blocks(**blocks_kwargs) as demo:
-        header_html = gr.HTML(_build_header_html(config, llm_manager, public_url_holder.get("url", "")))
+        header_html = gr.HTML(_build_header_html(config, llm_manager, public_url_holder.get("url", ""), startup_state))
 
         with gr.Row():
             # LEFT COLUMN: Prompt, Examples, Controls, Settings
@@ -426,11 +438,52 @@ def create_ui(
             btn.click(fn=lambda t=ex_text: t, inputs=None, outputs=prompt_box)
 
         def _refresh_status_and_scanner():
-            hdr = _build_header_html(config, llm_manager, public_url_holder.get("url", ""))
+            hdr = _build_header_html(config, llm_manager, public_url_holder.get("url", ""), startup_state)
             rep = scan_temp_space(config.paths)
             return hdr, format_temp_space_markdown(rep)
 
         scan_btn.click(fn=_refresh_status_and_scanner, inputs=None, outputs=[header_html, temp_scanner_md])
+
+        if hasattr(gr, "Timer"):
+            startup_timer = gr.Timer(value=4.0, active=not startup_state.get("ready", True))
+
+            def _on_startup_tick():
+                hdr, scan_md = _refresh_status_and_scanner()
+                if startup_state.get("error"):
+                    stg = _render_stage_html(
+                        "Done",
+                        1.0,
+                        "Backend startup failed.",
+                        error_text=str(startup_state["error"]),
+                    )
+                    return hdr, stg, scan_md, gr.update(active=False)
+                if startup_state.get("ready"):
+                    stg = (
+                        _render_stage_html(
+                            "Planning",
+                            0.0,
+                            f"Model ready ({llm_manager.status.active_backend}, {llm_manager.status.tokens_per_second:.1f} tok/s) — enter a topic and click Generate.",
+                        )
+                        if not orchestrator.is_running
+                        else gr.update()
+                    )
+                    return hdr, stg, scan_md, gr.update(active=False)
+                stg = (
+                    _render_stage_html(
+                        "Planning",
+                        0.0,
+                        f"Warming up model backend: {startup_state.get('phase', 'Loading...')}",
+                    )
+                    if not orchestrator.is_running
+                    else gr.update()
+                )
+                return hdr, stg, scan_md, gr.update(active=True)
+
+            startup_timer.tick(
+                fn=_on_startup_tick,
+                inputs=None,
+                outputs=[header_html, stage_html, temp_scanner_md, startup_timer],
+            )
 
         def _on_select_bundle(vid_id: str | None):
             vpath, dl_path, sb_txt, code_txt, info = _load_bundle_details(config, vid_id)
@@ -515,6 +568,30 @@ def create_ui(
             style: str,
             max_fix: float,
         ) -> Generator[tuple[Any, ...], None, None]:
+            if not startup_state.get("ready", True):
+                err = str(startup_state.get("error") or "")
+                msg = (
+                    f"Model startup failed: {err}"
+                    if err
+                    else f"Model backend is still initializing ({startup_state.get('phase', 'loading...')}). Check the Header status and try again in a moment."
+                )
+                yield (
+                    gr.update(interactive=True),
+                    _render_stage_html("Planning", 0.0, "Waiting for model server.", msg),
+                    "",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    msg,
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    _build_header_html(config, llm_manager, public_url_holder.get("url", ""), startup_state),
+                    gr.update(),
+                )
+                return
+
             clean_prompt = (prompt or "").strip()
             if not clean_prompt:
                 yield (

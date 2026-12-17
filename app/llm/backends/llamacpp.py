@@ -59,7 +59,12 @@ def _ensure_llama_server(tools_dir: Path) -> Path:
                 cuda_asset = None
                 for a in assets:
                     name = str(a.get("name", "")).lower()
-                    if "ubuntu" in name and "cuda" in name and "x64" in name and name.endswith(".tar.gz"):
+                    if (
+                        ("ubuntu" in name or "linux" in name)
+                        and "cuda" in name
+                        and ("x64" in name or "x86_64" in name)
+                        and (name.endswith(".tar.gz") or name.endswith(".tgz"))
+                    ):
                         cuda_asset = a.get("browser_download_url")
                         break
                 if cuda_asset:
@@ -95,6 +100,7 @@ def _ensure_llama_server(tools_dir: Path) -> Path:
             str(src_dir),
             "-B",
             str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
             "-DGGML_CUDA=ON",
             "-DCMAKE_CUDA_ARCHITECTURES=75",
             "-DLLAMA_CURL=OFF",
@@ -258,6 +264,8 @@ class LlamaCppBackend(LLMBackend):
                 str(ctx_size),
                 "-ngl",
                 str(ngl),
+                "-fa",
+                str(lcfg.get("flash_attn", "off")),
                 "-np",
                 str(parallel),
                 "--jinja",
@@ -285,8 +293,10 @@ class LlamaCppBackend(LLMBackend):
 
             ready = wait_for_server_ready(
                 self.config.llm_base_url,
-                timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 600)),
+                timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 240)),
                 proc=self.proc,
+                log_path=self.log_path,
+                log_prefix="[llama.cpp]",
             )
             if ready:
                 self.served_model_id = self.config.model_id

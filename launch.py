@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -237,6 +238,22 @@ def install_dependencies(ns_root: Path, logger: logging.Logger, skip_install: bo
     py_marker.write_text("ok\n", encoding="utf-8")
 
 
+def _external_cloudflared_running() -> bool:
+    """Return True if an external supervisor (e.g. Kaggle watcher) already runs cloudflared."""
+    if not sys.platform.startswith("linux"):
+        return False
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").lower()
+            if "cloudflared" in cmd and "tunnel" in cmd:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _start_cloudflared_fallback(port: int, tools_dir: Path, logger: logging.Logger) -> tuple[subprocess.Popen[Any] | None, str]:
     if not sys.platform.startswith("linux"):
         return None, ""
@@ -254,7 +271,7 @@ def _start_cloudflared_fallback(port: int, tools_dir: Path, logger: logging.Logg
         cf_bin.chmod(0o755)
 
     proc = subprocess.Popen(
-        [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        [str(cf_bin), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -273,12 +290,14 @@ def _start_cloudflared_fallback(port: int, tools_dir: Path, logger: logging.Logg
     return proc, url
 
 
-def _print_url_banner(local_url: str, public_url: str, config: Any) -> None:
+def _print_url_banner(local_url: str, public_url: str, config: Any, llm_phase: str = "") -> None:
     border = "=" * 74
     print("\n" + border)
     print(f"  {config.app_name} IS LIVE")
-    print(f"  Local URL   : {local_url}")
-    print(f"  Public URL  : {public_url or '(Share disabled / local only)'}")
+    print(f"  Local URL: {local_url}")
+    print(f"  UI Bind  : http://{config.host}:{config.ui_port}")
+    print(f"  LLM API  : http://127.0.0.1:{config.llm_port}/v1 ({llm_phase or 'initializing'})")
+    print(f"  Public URL  : {public_url or '(Share disabled / external tunnel)'}")
     print(f"  Temp Storage: {config.paths.namespace_root}")
     print(f"  Videos Dir  : {config.paths.videos}")
     print(border + "\n", flush=True)
@@ -291,6 +310,7 @@ def main() -> None:
     parser.add_argument("--skip-download", action="store_true", help="Skip Hugging Face / Kokoro background download")
     parser.add_argument("--skip-selftest", action="store_true", help="Skip Manim startup self-test render")
     parser.add_argument("--no-share", action="store_true", help="Disable Gradio share / cloudflared public tunnel")
+    parser.add_argument("--wait-for-llm", action="store_true", help="Wait for LLM health check before opening Gradio port")
     parser.add_argument("--port", type=int, default=0, help="Override UI port")
     args = parser.parse_args()
 
@@ -332,12 +352,6 @@ def main() -> None:
     # Step 2: Install system packages and Python requirements in parallel with download
     install_dependencies(ns_root, logger, skip_install=args.skip_install)
 
-    if dl_thread is not None:
-        logger.info("Waiting for background model download to finish...")
-        dl_thread.join()
-        if dl_errors:
-            logger.warning("Background download notice: %s (serving backend will retry/fallback).", dl_errors[0])
-
     # Now all packages (gradio, pydantic, httpx, manim, etc.) are guaranteed installed
     from app.config import load_config
     from app.llm.manager import LLMManager
@@ -345,63 +359,116 @@ def main() -> None:
     from app.ui import create_ui
 
     config = load_config()
-
-    # Step 4 & 5: Pick & start LLM backend + health check + tok/s check
-    logger.info("=== Step 4 & 5: Starting LLM Backend & Health Check ===")
     llm_manager = LLMManager(config)
-    status = llm_manager.start()
-    logger.info(
-        "LLM Active: backend=%s | model=%s | %.2f tok/s",
-        status.active_backend,
-        status.served_model_id,
-        status.tokens_per_second,
-    )
-
-    # Step 6: Manim self-test render (no LLM)
-    if not args.skip_selftest:
-        logger.info("=== Step 6: Running Standalone Manim Self-Test Render ===")
-        from tests.selftest_render import run_selftest
-
-        out_mp4 = run_selftest(config.paths.scratch)
-        logger.info("Manim self-test passed: %s", out_mp4)
-
-    # Step 7 & 8: Launch Gradio UI + public URL banner
     orchestrator = ExplainerOrchestrator(config, llm_manager)
     public_url_holder = {"url": ""}
-    demo, style_kwargs = create_ui(config, llm_manager, orchestrator, public_url_holder)
+    startup_state: dict[str, Any] = {"ready": False, "phase": "Downloading model & initializing", "error": ""}
+
+    def _finish_backend_and_selftest() -> None:
+        try:
+            if dl_thread is not None:
+                startup_state["phase"] = "Waiting for model download to finish..."
+                logger.info("Waiting for background model download to finish...")
+                dl_thread.join()
+                if dl_errors:
+                    logger.warning("Background download notice: %s (serving backend will retry/fallback).", dl_errors[0])
+
+            startup_state["phase"] = "Starting LLM server & running health check..."
+            logger.info("=== Step 4 & 5: Starting LLM Backend & Health Check ===")
+            status = llm_manager.start()
+            logger.info(
+                "LLM Active: backend=%s | model=%s | %.2f tok/s",
+                status.active_backend,
+                status.served_model_id,
+                status.tokens_per_second,
+            )
+
+            if not args.skip_selftest:
+                startup_state["phase"] = "Running Manim self-test render..."
+                logger.info("=== Step 6: Running Standalone Manim Self-Test Render ===")
+                from tests.selftest_render import run_selftest
+
+                out_mp4 = run_selftest(config.paths.scratch)
+                logger.info("Manim self-test passed: %s", out_mp4)
+
+            startup_state["phase"] = f"Ready ({status.active_backend}, {status.tokens_per_second:.1f} tok/s)"
+            startup_state["ready"] = True
+            logger.info("=== All Systems Ready (%s) | UI Port=%s | LLM Port=%s ===", startup_state["phase"], config.ui_port, config.llm_port)
+            _print_url_banner(f"http://127.0.0.1:{config.ui_port}", public_url_holder.get("url", ""), config, llm_phase=startup_state["phase"])
+        except Exception as exc:
+            startup_state["error"] = str(exc)
+            logger.exception("Startup initialization failed.")
+
+    if args.wait_for_llm:
+        _finish_backend_and_selftest()
+    else:
+        threading.Thread(target=_finish_backend_and_selftest, daemon=True).start()
+
+    # Step 7 & 8: Launch Gradio UI immediately so port 7860 & Cloudflare tunnels connect without delay
+    demo, style_kwargs = create_ui(
+        config,
+        llm_manager,
+        orchestrator,
+        public_url_holder,
+        startup_state=startup_state,
+    )
 
     cf_proc: subprocess.Popen[Any] | None = None
+    shutdown_event = threading.Event()
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        logger.info("Received signal %s; shutting down LLM & UI cleanly...", signum)
+        shutdown_event.set()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _handle_signal)
+
     try:
-        launch_res = demo.launch(
+        local_url = f"http://127.0.0.1:{config.ui_port}"
+        share_url = ""
+        logger.info("Binding Gradio UI on %s:%s (LLM API port: %s)...", config.host, config.ui_port, config.llm_port)
+        launch_common = dict(
             server_name=config.host,
             server_port=config.ui_port,
-            share=config.share_gradio,
             prevent_thread_lock=True,
             allowed_paths=[str(config.paths.namespace_root), str(config.paths.temp_root)],
             **style_kwargs,
         )
-        local_url = f"http://127.0.0.1:{config.ui_port}"
-        share_url = ""
-        if isinstance(launch_res, tuple) and len(launch_res) >= 3:
-            local_url = str(launch_res[1] or local_url)
-            share_url = str(launch_res[2] or "")
-        elif getattr(demo, "share_url", None):
-            share_url = str(demo.share_url)
 
-        if config.share_gradio and not share_url and config.cloudflared_fallback:
+        if config.share_gradio:
+            try:
+                launch_res = demo.launch(share=True, **launch_common)
+                if isinstance(launch_res, tuple) and len(launch_res) >= 3:
+                    local_url = str(launch_res[1] or local_url)
+                    share_url = str(launch_res[2] or "")
+                elif getattr(demo, "share_url", None):
+                    share_url = str(demo.share_url)
+            except Exception as exc:
+                logger.warning("Gradio share=True failed (%s); launching locally.", exc)
+                demo.launch(share=False, **launch_common)
+        else:
+            demo.launch(share=False, **launch_common)
+
+        if config.share_gradio and not share_url and config.cloudflared_fallback and not _external_cloudflared_running():
             logger.warning("Gradio share link unavailable; starting cloudflared tunnel fallback...")
             cf_proc, share_url = _start_cloudflared_fallback(config.ui_port, config.paths.tools, logger)
 
         public_url_holder["url"] = share_url or local_url
-        _print_url_banner(local_url, share_url, config)
+        _print_url_banner(local_url, share_url, config, llm_phase=startup_state["phase"])
 
-        while True:
-            time.sleep(2.0)
+        while not shutdown_event.wait(2.0):
+            pass
     except KeyboardInterrupt:
         logger.info("Shutting down cleanly...")
     finally:
         if cf_proc is not None and cf_proc.poll() is None:
             cf_proc.terminate()
+        try:
+            demo.close()
+        except Exception:
+            pass
         llm_manager.stop()
 
 

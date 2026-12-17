@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -94,22 +95,50 @@ class VLLMBackend(LLMBackend):
         self.proc: subprocess.Popen[Any] | None = None
         self.log_path = config.paths.logs / "vllm_server.log"
 
-    def _resolve_target_models(self) -> list[str]:
+    def _resolve_target_models(self, is_turing: bool) -> list[str]:
         """Determine candidate model IDs for vLLM (4-bit AWQ/GPTQ preferred on T4)."""
         if self.config.model_local_path and Path(self.config.model_local_path).exists():
             return [self.config.model_local_path]
         if self.config.model_id == "Qwen/Qwen3.8-27B":
-            # Use verified 4-bit AWQ/GPTQ builds first; base BF16 weights exceed 30GB VRAM
+            # On T4 (SM 7.5), try primary downloaded AWQ first; avoid downloading 3 extra 18GB repos before falling back to llama.cpp
+            if is_turing:
+                return [self.config.awq_id]
             candidates = [self.config.awq_id] + list(self.config.awq_fallback_ids)
             return list(dict.fromkeys(c for c in candidates if c))
         return [self.config.model_id]
 
+    def _supported_cli_flags(self) -> set[str]:
+        """Inspect vllm api_server --help flags so optional flags never crash across versions."""
+        try:
+            res = subprocess.run(
+                [sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--help"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            help_text = res.stdout + "\n" + res.stderr
+            flags: set[str] = set()
+            for flag in ("--disable-custom-all-reduce", "--language-model-only", "--skip-mm-profiling"):
+                if flag in help_text:
+                    flags.add(flag)
+            return flags
+        except Exception:
+            return set()
+
     def _try_upgrade_vllm(self) -> None:
         min_ver = self.config.min_vllm_version
         logger.info("Attempting to install/upgrade vllm>=%s into temp cache...", min_ver)
-        cmd = [sys.executable, "-m", "pip", "install", "-U", f"vllm>={min_ver}"]
+        env = os.environ.copy()
+        env.update(self.config.extra_env)
+        uv_bin = shutil.which("uv")
+        cmd = (
+            [uv_bin, "pip", "install", "--system", f"vllm>={min_ver}"]
+            if uv_bin
+            else [sys.executable, "-m", "pip", "install", "-U", f"vllm>={min_ver}"]
+        )
         try:
-            subprocess.run(cmd, check=True, timeout=600)
+            subprocess.run(cmd, env=env, check=True, timeout=600)
         except Exception as exc:
             logger.warning("Could not auto-install/upgrade vllm>=%s: %s", min_ver, exc)
 
@@ -126,23 +155,21 @@ class VLLMBackend(LLMBackend):
             if not ok_ver:
                 raise BackendStartupError(ver_msg)
 
+        is_turing = any(g.sm_tuple < (8, 0) for g in gpus)
         vcfg = self.config.serving.get("vllm", {})
         tp_size = min(int(vcfg.get("tensor_parallel_size", 2)), len(gpus))
-        dtype = str(vcfg.get("dtype", "float16"))
-        # Turing (T4 SM 7.5) cannot execute bfloat16
-        if any(g.sm_tuple < (8, 0) for g in gpus):
-            dtype = "float16"
+        dtype = "float16" if is_turing else str(vcfg.get("dtype", "float16"))
 
         max_len = int(vcfg.get("max_model_len", self.config.context_length))
         gpu_util = float(vcfg.get("gpu_memory_utilization", 0.88))
         offload_gb = int(vcfg.get("cpu_offload_gb_fallback", 8))
 
-        candidates = self._resolve_target_models()
+        supported_flags = self._supported_cli_flags()
+        candidates = self._resolve_target_models(is_turing=is_turing)
         errors: list[str] = []
 
         for model_ref in candidates:
             qmethod = _detect_checkpoint_quant(model_ref, self.config.paths.hf_cache)
-            # First try pure GPU TP=2; on OOM retry with cpu_offload_gb
             attempts = [0, offload_gb]
             for cpu_offload in attempts:
                 if qmethod == "bitsandbytes":
@@ -174,6 +201,13 @@ class VLLMBackend(LLMBackend):
                     cmd.append("--enable-prefix-caching")
                 if vcfg.get("enforce_eager", True):
                     cmd.append("--enforce-eager")
+                if tp_size > 1 and "--disable-custom-all-reduce" in supported_flags:
+                    cmd.append("--disable-custom-all-reduce")
+                if not self.config.pipeline.get("enable_vision_review", False):
+                    if "--language-model-only" in supported_flags:
+                        cmd.append("--language-model-only")
+                    elif "--skip-mm-profiling" in supported_flags:
+                        cmd.append("--skip-mm-profiling")
                 if cpu_offload > 0:
                     cmd.extend(["--cpu-offload-gb", str(cpu_offload)])
                 if qmethod and qmethod not in {"compressed-tensors"}:
@@ -188,12 +222,19 @@ class VLLMBackend(LLMBackend):
                 env.update(self.config.extra_env)
                 env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
                 env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                # Prevent 2x T4 PCIe NCCL P2P deadlocks on Kaggle containers
+                if tp_size > 1:
+                    env["NCCL_P2P_DISABLE"] = "1"
+                    env["NCCL_IB_DISABLE"] = "1"
+                    env["NCCL_CUMEM_ENABLE"] = "0"
+                    env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
                 logger.info(
-                    "Starting vLLM (%s) for model=%s cpu_offload_gb=%s...",
+                    "Starting vLLM (%s) for model=%s cpu_offload_gb=%s (NCCL_P2P_DISABLE=%s)...",
                     ver_msg,
                     model_ref,
                     cpu_offload,
+                    env.get("NCCL_P2P_DISABLE", "0"),
                 )
                 with self.log_path.open("w", encoding="utf-8") as log_fh:
                     self.proc = subprocess.Popen(
@@ -205,8 +246,10 @@ class VLLMBackend(LLMBackend):
 
                 ready = wait_for_server_ready(
                     self.config.llm_base_url,
-                    timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 600)),
+                    timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 240)),
                     proc=self.proc,
+                    log_path=self.log_path,
+                    log_prefix="[vllm]",
                 )
                 if ready:
                     self.served_model_id = model_ref
