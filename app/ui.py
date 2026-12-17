@@ -1,10 +1,9 @@
-"""Gradio Blocks dark-themed frontend with live progress, temp-space scanner, and library."""
+"""Gradio Blocks studio frontend with unified dark theme, clean prompt/video layout, and temp-space scanner."""
 
 from __future__ import annotations
 
 import html
 import inspect
-import json
 import threading
 import time
 from pathlib import Path
@@ -15,7 +14,7 @@ import gradio as gr
 from app.config import AppConfig
 from app.llm.backends.base import detect_gpus
 from app.llm.manager import LLMManager
-from app.pipeline.events import STAGES, PipelineEvent
+from app.pipeline.events import PipelineEvent
 from app.pipeline.orchestrator import ExplainerOrchestrator, JobOutcome, JobRequest
 from app.storage import (
     clear_all_videos,
@@ -28,12 +27,12 @@ from app.storage import (
 )
 
 EXAMPLE_PROMPTS = [
-    "Explain how backpropagation updates neural network weights step by step",
-    "Why does Pythagoras' theorem a^2 + b^2 = c^2 hold visually?",
-    "How does self-attention let Transformers connect words across a sentence?",
-    "Explain Bayes' theorem using an intuitive medical screening example",
-    "How does gradient descent find a valley without overshooting?",
-    "Why do Fourier transforms decompose any wave into rotating circles?",
+    ("Backpropagation in neural networks", "Explain how backpropagation updates neural network weights step by step"),
+    ("Visual proof of Pythagoras' theorem", "Why does Pythagoras' theorem a^2 + b^2 = c^2 hold visually?"),
+    ("Transformer self-attention", "How does self-attention let Transformers connect words across a sentence?"),
+    ("Bayes' theorem intuition", "Explain Bayes' theorem using an intuitive medical screening example"),
+    ("Gradient descent intuition", "How does gradient descent find a valley without overshooting?"),
+    ("Fourier transforms & circles", "Why do Fourier transforms decompose any wave into rotating circles?"),
 ]
 
 LENGTH_OPTIONS = {
@@ -44,53 +43,131 @@ LENGTH_OPTIONS = {
 }
 
 CUSTOM_CSS = """
+:root {
+    color-scheme: dark;
+}
 body, .gradio-container {
-    background-color: #0B0F1A !important;
+    background: #070B14 !important;
     color: #F8FAFC !important;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
 }
-.header-bar {
-    background: linear-gradient(135deg, #0F172A 0%, #172554 100%);
-    border: 1px solid #1E3A8A;
-    border-radius: 12px;
+.gradio-container {
+    max-width: 1460px !important;
+    margin: 0 auto !important;
+    padding: 18px 22px 28px 22px !important;
+}
+.studio-header {
+    background: linear-gradient(135deg, #0D1425 0%, #111C38 100%);
+    border: 1px solid #1E293B;
+    border-radius: 14px;
     padding: 16px 20px;
-    margin-bottom: 12px;
+    margin-bottom: 14px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
-.badge-row {
+.studio-title-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.studio-title {
+    margin: 0;
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #F8FAFC;
+}
+.studio-subtitle {
+    margin-top: 3px;
+    font-size: 13px;
+    color: #94A3B8;
+}
+.pill-row {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 10px;
+    margin-top: 12px;
 }
-.status-badge {
-    background: #1E293B;
-    border: 1px solid #334155;
+.pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid #253349;
     border-radius: 999px;
     padding: 5px 12px;
-    font-size: 13px;
+    font-size: 12.5px;
     color: #E2E8F0;
 }
-.status-badge strong {
-    color: #FACC15;
+.pill-label {
+    color: #94A3B8;
+    font-weight: 500;
+}
+.dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+}
+.dot-ok { background: #10B981; box-shadow: 0 0 8px #10B981; }
+.dot-warn { background: #FACC15; box-shadow: 0 0 8px #FACC15; }
+.dot-err { background: #EF4444; box-shadow: 0 0 8px #EF4444; }
+.side-card, .main-card, .library-card {
+    background: #0C1322 !important;
+    border: 1px solid #1E293B !important;
+    border-radius: 14px !important;
+    padding: 16px !important;
+}
+.section-kicker {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #60A5FA;
+    margin-bottom: 6px;
+}
+.topic-btn button {
+    justify-content: flex-start !important;
+    text-align: left !important;
+    font-size: 12.5px !important;
+    padding: 7px 11px !important;
+    border-radius: 8px !important;
+    background: #111B30 !important;
+    border: 1px solid #22304A !important;
+    color: #CBD5E1 !important;
+}
+.topic-btn button:hover {
+    background: #172542 !important;
+    border-color: #3B82F6 !important;
+    color: #FFFFFF !important;
+}
+.stage-card {
+    background: #090F1C;
+    border: 1px solid #1E293B;
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin: 8px 0 12px 0;
 }
 .stage-track {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    margin: 8px 0;
+    margin-bottom: 8px;
 }
 .stage-pill {
-    padding: 4px 10px;
+    padding: 3px 10px;
     border-radius: 999px;
-    font-size: 12px;
-    border: 1px solid #334155;
+    font-size: 11.5px;
+    font-weight: 500;
+    border: 1px solid #1E293B;
     background: #0F172A;
-    color: #94A3B8;
+    color: #64748B;
 }
 .stage-pill.active {
     background: #1D4ED8;
     border-color: #60A5FA;
     color: #FFFFFF;
-    font-weight: 600;
 }
 .stage-pill.done {
     background: #064E3B;
@@ -99,26 +176,85 @@ body, .gradio-container {
 }
 .prog-outer {
     width: 100%;
-    height: 10px;
+    height: 7px;
     background: #1E293B;
     border-radius: 999px;
     overflow: hidden;
-    margin: 6px 0 10px 0;
+    margin-bottom: 8px;
 }
 .prog-inner {
     height: 100%;
-    background: linear-gradient(90deg, #3B82F6, #10B981);
+    background: linear-gradient(90deg, #3B82F6 0%, #10B981 100%);
     transition: width 0.25s ease;
 }
 .friendly-error {
-    background: #450A0A;
+    background: rgba(127, 29, 29, 0.35);
     border: 1px solid #EF4444;
     color: #FECACA;
     border-radius: 8px;
-    padding: 10px 14px;
-    margin-top: 6px;
+    padding: 9px 12px;
+    margin-top: 8px;
+    font-size: 13px;
 }
+.video-hero video {
+    border-radius: 12px !important;
+    background: #050811 !important;
+}
+footer { display: none !important; }
 """
+
+
+def _build_dark_theme() -> gr.themes.Base:
+    theme = gr.themes.Base(
+        primary_hue="blue",
+        secondary_hue="emerald",
+        neutral_hue="slate",
+    )
+    tokens = {
+        "body_background_fill": "#070B14",
+        "body_background_fill_dark": "#070B14",
+        "background_fill_primary": "#0C1322",
+        "background_fill_primary_dark": "#0C1322",
+        "background_fill_secondary": "#111827",
+        "background_fill_secondary_dark": "#111827",
+        "block_background_fill": "#0C1322",
+        "block_background_fill_dark": "#0C1322",
+        "block_border_color": "#1E293B",
+        "block_border_color_dark": "#1E293B",
+        "block_label_background_fill": "#0C1322",
+        "block_label_background_fill_dark": "#0C1322",
+        "block_label_text_color": "#94A3B8",
+        "block_label_text_color_dark": "#94A3B8",
+        "block_title_text_color": "#E2E8F0",
+        "block_title_text_color_dark": "#E2E8F0",
+        "input_background_fill": "#070B14",
+        "input_background_fill_dark": "#070B14",
+        "input_border_color": "#2A3952",
+        "input_border_color_dark": "#2A3952",
+        "body_text_color": "#F8FAFC",
+        "body_text_color_dark": "#F8FAFC",
+        "body_text_color_subdued": "#94A3B8",
+        "body_text_color_subdued_dark": "#94A3B8",
+        "button_primary_background_fill": "#2563EB",
+        "button_primary_background_fill_dark": "#2563EB",
+        "button_primary_background_fill_hover": "#1D4ED8",
+        "button_primary_background_fill_hover_dark": "#1D4ED8",
+        "button_primary_text_color": "#FFFFFF",
+        "button_primary_text_color_dark": "#FFFFFF",
+        "button_secondary_background_fill": "#162035",
+        "button_secondary_background_fill_dark": "#162035",
+        "button_secondary_background_fill_hover": "#1E293B",
+        "button_secondary_background_fill_hover_dark": "#1E293B",
+        "button_secondary_text_color": "#E2E8F0",
+        "button_secondary_text_color_dark": "#E2E8F0",
+        "border_color_primary": "#1E293B",
+        "border_color_primary_dark": "#1E293B",
+    }
+    valid_params = set(inspect.signature(theme.set).parameters.keys())
+    filtered = {k: v for k, v in tokens.items() if k in valid_params}
+    if filtered:
+        theme = theme.set(**filtered)
+    return theme
 
 
 def _build_header_html(
@@ -131,45 +267,48 @@ def _build_header_html(
     st = startup_state or {"ready": True, "phase": "Ready", "error": ""}
     gpus = detect_gpus()
     if gpus:
-        vram_text = " | ".join(
-            f"GPU{g.index}: {g.memory_used_mb}/{g.memory_total_mb} MB" for g in gpus
+        vram_text = " · ".join(
+            f"GPU{g.index} {g.memory_used_mb}/{g.memory_total_mb} MB" for g in gpus
         )
     else:
-        vram_text = "CPU / No CUDA GPU"
+        vram_text = "CPU / Mock"
 
     report = scan_temp_space(config.paths)
     temp_label = "/kaggle/temp" if report.is_kaggle_temp else report.temp_root
-    url_badge = (
-        f'<span class="status-badge"><strong>Public URL:</strong> {html.escape(public_url)}</span>'
+
+    if st.get("error"):
+        dot_cls = "dot-err"
+        engine_text = f"Error: {str(st['error']).splitlines()[0][:70]}"
+    elif not st.get("ready", True):
+        dot_cls = "dot-warn"
+        engine_text = f"Warming up: {st.get('phase', 'Loading model...')}"
+    else:
+        dot_cls = "dot-ok"
+        engine_text = f"{status.active_backend} · {status.served_model_id or config.model_id} · {status.tokens_per_second:.1f} tok/s"
+
+    url_pill = (
+        f'<span class="pill"><span class="pill-label">Public:</span> <code>{html.escape(public_url)}</code></span>'
         if public_url
         else ""
     )
 
-    if st.get("error"):
-        backend_badge = f'<span class="status-badge" style="border-color:#EF4444;color:#FECACA;"><strong>Backend Error:</strong> {html.escape(str(st["error"])[:90])}</span>'
-    elif not st.get("ready", True):
-        backend_badge = f'<span class="status-badge" style="border-color:#FACC15;"><strong>Backend:</strong> Initializing ({html.escape(str(st.get("phase", "Loading")))})</span>'
-    else:
-        backend_badge = f'<span class="status-badge"><strong>Backend:</strong> {html.escape(status.active_backend)} ({status.tokens_per_second:.1f} tok/s)</span>'
-
     return f"""
-    <div class="header-bar">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+    <div class="studio-header">
+      <div class="studio-title-row">
         <div>
-          <h2 style="margin:0;color:#F8FAFC;">{html.escape(config.app_name)}</h2>
-          <div style="color:#94A3B8;font-size:13px;">
-            3Blue1Brown-style ManimCE explainer generator &middot; Models, prompts &amp; videos stored in <code>{html.escape(report.namespace_root)}</code>
+          <h1 class="studio-title">{html.escape(config.app_name)}</h1>
+          <div class="studio-subtitle">
+            Narrated 3Blue1Brown-style ManimCE explainer videos &middot; Stored in <code>{html.escape(report.namespace_root)}</code>
           </div>
         </div>
       </div>
-      <div class="badge-row">
-        <span class="status-badge"><strong>Model:</strong> {html.escape(status.served_model_id or config.model_id)}</span>
-        {backend_badge}
-        <span class="status-badge"><strong>Ports:</strong> UI :{config.ui_port} &middot; LLM :{config.llm_port}</span>
-        <span class="status-badge"><strong>VRAM:</strong> {html.escape(vram_text)}</span>
-        <span class="status-badge"><strong>Temp Space ({html.escape(temp_label)}):</strong> {human_bytes(report.disk_free_bytes)} free &middot; {report.videos_count} video(s)</span>
-        <span class="status-badge"><strong>Working Dir:</strong> {human_bytes(report.working_used_bytes)} used</span>
-        {url_badge}
+      <div class="pill-row">
+        <span class="pill"><span class="dot {dot_cls}"></span><span class="pill-label">Engine:</span> {html.escape(engine_text)}</span>
+        <span class="pill"><span class="pill-label">GPUs:</span> {html.escape(vram_text)}</span>
+        <span class="pill"><span class="pill-label">Ports:</span> UI :{config.ui_port} &middot; LLM :{config.llm_port}</span>
+        <span class="pill"><span class="pill-label">Temp ({html.escape(temp_label)}):</span> {human_bytes(report.disk_free_bytes)} free &middot; {report.videos_count} video(s)</span>
+        <span class="pill"><span class="pill-label">Working:</span> {human_bytes(report.working_used_bytes)} used</span>
+        {url_pill}
       </div>
     </div>
     """
@@ -198,18 +337,18 @@ def _render_stage_html(current_stage: str, progress: float, message: str, error_
             cls += " done"
         elif idx < cur_idx:
             cls += " done"
-        elif idx == cur_idx:
+        elif idx == cur_idx and (progress > 0.0 or current_stage != "Planning"):
             cls += " active"
         pills.append(f'<span class="{cls}">{html.escape(name)}</span>')
 
     pct = int(max(0, min(100, round(progress * 100))))
     err_block = (
-        f'<div class="friendly-error"><strong>Notice:</strong> {html.escape(error_text)}</div>'
+        f'<div class="friendly-error"><strong>Issue:</strong> {html.escape(error_text)}</div>'
         if error_text
         else ""
     )
     return f"""
-    <div>
+    <div class="stage-card">
       <div class="stage-track">{''.join(pills)}</div>
       <div class="prog-outer"><div class="prog-inner" style="width:{pct}%;"></div></div>
       <div style="font-size:13px;color:#CBD5E1;"><strong>{pct}%</strong> &mdash; {html.escape(message)}</div>
@@ -221,15 +360,15 @@ def _render_stage_html(current_stage: str, progress: float, message: str, error_
 def _friendly_error(raw_error: str) -> str:
     low = raw_error.lower()
     if "cancelled" in low:
-        return "Generation was cancelled by your Stop request."
+        return "Generation stopped cleanly."
     if "latex" in low or "dvisvgm" in low or "mathtex" in low:
-        return "A math formula failed LaTeX compilation even after retries. Try simplifying the prompt or opening the Live Log."
+        return "A math formula failed LaTeX compilation even after automatic retries. Try rephrasing or inspect Live Console."
     if "out of memory" in low or "oom" in low:
-        return "Memory limit reached during rendering or generation. Try Draft/720p quality or fewer scenes."
+        return "Memory limit reached. Try 480p15/720p30 quality or a shorter target length."
     if "connection" in low or "refused" in low:
-        return "Local LLM server did not respond on port 8000. Check logs/launch.log for backend status."
+        return "Local LLM server on port 8000 is not reachable yet. Check the Engine badge or Live Console."
     first_line = raw_error.strip().splitlines()[0] if raw_error.strip() else "Unexpected error."
-    return f"Generation stopped: {first_line[:220]} (see Live Log accordion for details)."
+    return f"Generation stopped: {first_line[:220]}"
 
 
 def _library_state_raw(config: AppConfig) -> tuple[list[tuple[str, str]], list[str], str | None, str]:
@@ -237,13 +376,13 @@ def _library_state_raw(config: AppConfig) -> tuple[list[tuple[str, str]], list[s
     gallery_items: list[tuple[str, str]] = []
     choices: list[str] = []
     for b in bundles:
-        caption = f"{b['title']} ({b['duration_seconds']}s, {b['size_human']})"
+        caption = f"{b['title']} ({b['duration_seconds']}s · {b['size_human']})"
         thumb = b["thumbnail_path"] or ""
         if thumb:
             gallery_items.append((thumb, caption))
         choices.append(b["id"])
     default_id = choices[0] if choices else None
-    summary = f"Showing {len(bundles)} video bundle(s) stored in `{config.paths.videos}`"
+    summary = f"**{len(bundles)}** video(s) saved in `{config.paths.videos}`"
     return gallery_items, choices, default_id, summary
 
 
@@ -254,7 +393,7 @@ def _library_state(config: AppConfig) -> tuple[list[tuple[str, str]], Any, str]:
 
 def _load_bundle_details(config: AppConfig, video_id: str | None) -> tuple[str | None, str | None, str, str, str]:
     if not video_id:
-        return None, None, "{}", "# Select a video from the library.", "No video selected."
+        return None, None, "{}", "# Select a video from the library.", "Ready — generated videos appear here."
     bundles = {b["id"]: b for b in list_video_bundles(config.paths)}
     b = bundles.get(video_id)
     if not b:
@@ -271,9 +410,9 @@ def _load_bundle_details(config: AppConfig, video_id: str | None) -> tuple[str |
             code_parts.append(f"# === {py.name} ===\n{py.read_text(encoding='utf-8')}")
     code_text = "\n\n".join(code_parts) or "# No scene files recorded."
     info = (
-        f"**Title:** {b['title']}  \n"
-        f"**Prompt:** {b['prompt']}  \n"
-        f"**Temp Path:** `{b['video_path']}` ({b['size_human']}, {b['duration_seconds']}s)"
+        f"**{b['title']}**  \n"
+        f"Prompt: _{b['prompt']}_  \n"
+        f"Saved in temp space: `{b['video_path']}` ({b['size_human']}, {b['duration_seconds']}s)"
     )
     return b["video_path"], b["video_path"], sb_text, code_text, info
 
@@ -285,14 +424,10 @@ def create_ui(
     public_url_holder: dict[str, str] | None = None,
     startup_state: dict[str, Any] | None = None,
 ) -> tuple[gr.Blocks, dict[str, Any]]:
-    """Build the Gradio Blocks app and return (demo, launch_style_kwargs)."""
+    """Build the redesigned dark-themed Gradio studio UI and return (demo, launch_style_kwargs)."""
     public_url_holder = public_url_holder or {"url": ""}
     startup_state = startup_state if startup_state is not None else {"ready": True, "phase": "Ready", "error": ""}
-    dark_theme = gr.themes.Base(
-        primary_hue="blue",
-        secondary_hue="emerald",
-        neutral_hue="slate",
-    )
+    dark_theme = _build_dark_theme()
 
     blocks_params = inspect.signature(gr.Blocks.__init__).parameters
     launch_params = inspect.signature(gr.Blocks.launch).parameters
@@ -315,52 +450,50 @@ def create_ui(
     with gr.Blocks(**blocks_kwargs) as demo:
         header_html = gr.HTML(_build_header_html(config, llm_manager, public_url_holder.get("url", ""), startup_state))
 
-        with gr.Row():
-            # LEFT COLUMN: Prompt, Examples, Controls, Settings
-            with gr.Column(scale=5):
+        with gr.Row(equal_height=False):
+            # LEFT SIDE: Clean Single-Column Prompt & Controls
+            with gr.Column(scale=4, elem_classes=["side-card"]):
+                gr.HTML('<div class="section-kicker">Prompt &amp; Controls</div>')
                 prompt_box = gr.Textbox(
-                    label="Topic or Question to Explain",
+                    label="Topic or Question",
+                    show_label=False,
                     placeholder="Ask anything to turn into a narrated 3Blue1Brown-style animated video...",
-                    lines=4,
+                    lines=5,
                 )
-                gr.Markdown("**Quick Example Prompts**")
                 with gr.Row():
-                    ex_btns = [gr.Button(txt[:42] + "...", size="sm") for txt in EXAMPLE_PROMPTS[:3]]
-                with gr.Row():
-                    ex_btns.extend(gr.Button(txt[:42] + "...", size="sm") for txt in EXAMPLE_PROMPTS[3:6])
-
-                with gr.Row():
-                    generate_btn = gr.Button("Generate Explainer Video", variant="primary", scale=3)
+                    generate_btn = gr.Button("Generate Video", variant="primary", scale=3)
                     stop_btn = gr.Button("Stop", variant="stop", scale=1)
 
-                with gr.Accordion("Video & Pipeline Settings", open=False):
-                    target_len_dd = gr.Dropdown(
-                        label="Target Length",
-                        choices=list(LENGTH_OPTIONS.keys()),
-                        value="1 minute (standard)",
-                    )
-                    quality_dd = gr.Dropdown(
-                        label="Final Render Quality",
-                        choices=["480p15", "720p30", "1080p30"],
-                        value=str(config.pipeline.get("default_quality", "720p30")),
-                    )
+                gr.HTML('<div class="section-kicker" style="margin-top:12px;">Quick Topics</div>')
+                ex_btns: list[gr.Button] = []
+                for short_lbl, _ in EXAMPLE_PROMPTS:
+                    ex_btns.append(gr.Button(short_lbl, size="sm", elem_classes=["topic-btn"]))
+
+                with gr.Accordion("Video Settings", open=False):
+                    with gr.Row():
+                        target_len_dd = gr.Dropdown(
+                            label="Target Length",
+                            choices=list(LENGTH_OPTIONS.keys()),
+                            value="1 minute (standard)",
+                        )
+                        quality_dd = gr.Dropdown(
+                            label="Quality",
+                            choices=["480p15", "720p30", "1080p30"],
+                            value=str(config.pipeline.get("default_quality", "720p30")),
+                        )
                     with gr.Row():
                         narration_chk = gr.Checkbox(
-                            label="Voice Narration (CPU Kokoro)",
+                            label="Voice Narration",
                             value=bool(config.tts.get("enabled_by_default", True)),
                         )
                         subtitles_chk = gr.Checkbox(
-                            label="Burn-in Subtitles",
+                            label="Burn Subtitles",
                             value=bool(config.pipeline.get("subtitles_burn_in", True)),
                         )
-                    voice_dd = gr.Dropdown(
-                        label="Narrator Voice",
-                        choices=voices,
-                        value=default_voice,
-                    )
+                    voice_dd = gr.Dropdown(label="Narrator Voice", choices=voices, value=default_voice)
                     with gr.Row():
                         audience_dd = gr.Dropdown(
-                            label="Audience Level",
+                            label="Audience",
                             choices=["beginner", "intermediate", "expert"],
                             value=str(config.pipeline.get("default_audience", "intermediate")),
                         )
@@ -370,72 +503,87 @@ def create_ui(
                             value=str(config.pipeline.get("default_style", "Midnight")),
                         )
                     max_fix_slider = gr.Slider(
-                        label="Max Fix Attempts per Scene",
+                        label="Max Fix Retries per Scene",
                         minimum=1,
                         maximum=6,
                         step=1,
                         value=int(config.pipeline.get("default_max_fix_attempts", 4)),
                     )
 
-            # RIGHT COLUMN: Video Player, Live Progress, Logs, Storyboard/Code/Temp Scanner Tabs
-            with gr.Column(scale=7):
-                video_player = gr.Video(label="Generated Explainer Video", interactive=False)
+            # RIGHT SIDE: Clean Hero Video Player + Stage Strip + Tabs
+            with gr.Column(scale=8, elem_classes=["main-card"]):
+                gr.HTML('<div class="section-kicker">Explainer Video Preview</div>')
+                video_player = gr.Video(
+                    label="Generated Video",
+                    show_label=False,
+                    interactive=False,
+                    height=430,
+                    elem_classes=["video-hero"],
+                )
                 with gr.Row():
-                    selected_info_md = gr.Markdown("Ready. Generated videos and prompts save to Kaggle temporary space.")
-                    download_video_btn = gr.DownloadButton("Download Video (.mp4)", visible=True)
+                    selected_info_md = gr.Markdown("Ready — enter a prompt on the left and click **Generate Video**.")
+                    download_video_btn = gr.DownloadButton("Download MP4", variant="secondary")
 
-                stage_html = gr.HTML(_render_stage_html("Planning", 0.0, "Idle — enter a topic and click Generate."))
-
-                with gr.Accordion("Live Pipeline Log & Token Stream", open=False):
-                    live_log_box = gr.Textbox(
-                        label="Live Logs & Streamed LLM Tokens",
-                        lines=10,
-                        max_lines=16,
-                        interactive=False,
-                    )
+                init_msg = (
+                    f"Warming up model backend: {startup_state.get('phase', 'Loading...')}"
+                    if not startup_state.get("ready", True)
+                    else "Idle — ready to generate."
+                )
+                stage_html = gr.HTML(_render_stage_html("Planning", 0.0, init_msg))
 
                 with gr.Tabs():
-                    with gr.Tab("Storyboard JSON"):
-                        storyboard_view = gr.Code(label="Planned Storyboard", language="json", value="{}")
-                    with gr.Tab("Generated Scene Code"):
-                        code_view = gr.Code(label="Manim CE Scene Scripts", language="python", value="# Generated scenes appear here.")
-                    with gr.Tab("Temp Space Scanner"):
-                        scan_btn = gr.Button("Scan Kaggle Temp Space Now", size="sm")
-                        temp_scanner_md = gr.Markdown(
-                            format_temp_space_markdown(scan_temp_space(config.paths))
+                    with gr.Tab("Live Console"):
+                        live_log_box = gr.Textbox(
+                            label="Pipeline Progress & Streamed Tokens",
+                            show_label=False,
+                            lines=10,
+                            max_lines=16,
+                            interactive=False,
                         )
+                    with gr.Tab("Storyboard"):
+                        storyboard_view = gr.Code(label="Planned Storyboard JSON", language="json", value="{}")
+                    with gr.Tab("Scene Code"):
+                        code_view = gr.Code(
+                            label="Generated ManimCE Scenes",
+                            language="python",
+                            value="# Generated ManimCE scenes appear here.",
+                        )
+                    with gr.Tab("Temp Storage"):
+                        scan_btn = gr.Button("Scan Kaggle Temp Space Now", size="sm")
+                        temp_scanner_md = gr.Markdown(format_temp_space_markdown(scan_temp_space(config.paths)))
 
-        # BOTTOM: Session Video Library inside Kaggle Temp Space
-        gr.Markdown("---")
-        gr.Markdown("### Session Video Library (Stored in Kaggle Temp Space)")
-        with gr.Row():
-            library_summary_md = gr.Markdown()
-            download_all_btn = gr.DownloadButton("Download All (.zip)")
-            clear_all_btn = gr.Button("Clear All", variant="stop", size="sm")
+        # BOTTOM: Session Video Library Card
+        with gr.Column(elem_classes=["library-card"]):
+            with gr.Row():
+                gr.HTML('<div class="section-kicker" style="margin-top:6px;">Session Video Library (Kaggle Temp Space)</div>')
+                download_all_btn = gr.DownloadButton("Download All (.zip)", size="sm")
+                clear_all_btn = gr.Button("Clear All", variant="stop", size="sm")
 
-        init_gallery, init_choices, init_default, init_sum = _library_state_raw(config)
-        library_summary_md.value = init_sum
+            init_gallery, init_choices, init_default, init_sum = _library_state_raw(config)
+            library_summary_md = gr.Markdown(init_sum)
 
-        library_gallery = gr.Gallery(
-            label="Generated Videos",
-            value=init_gallery,
-            columns=4,
-            height=220,
-            allow_preview=False,
-        )
-        with gr.Row():
-            library_select = gr.Dropdown(
-                label="Select Video Bundle",
-                choices=init_choices,
-                value=init_default,
-                scale=4,
+            library_gallery = gr.Gallery(
+                label="Generated Videos",
+                show_label=False,
+                value=init_gallery,
+                columns=4,
+                height=210,
+                allow_preview=False,
+                object_fit="cover",
             )
-            load_selected_btn = gr.Button("Load in Player", scale=1)
-            delete_selected_btn = gr.Button("Delete Selected", variant="secondary", scale=1)
+            with gr.Row():
+                library_select = gr.Dropdown(
+                    label="Select Video",
+                    choices=init_choices,
+                    value=init_default,
+                    scale=4,
+                )
+                load_selected_btn = gr.Button("Play Selected", variant="secondary", scale=1)
+                delete_selected_btn = gr.Button("Delete", variant="secondary", scale=1)
 
         # --- Event Handlers ---
-        for btn, ex_text in zip(ex_btns, EXAMPLE_PROMPTS):
-            btn.click(fn=lambda t=ex_text: t, inputs=None, outputs=prompt_box)
+        for btn, (_, full_prompt) in zip(ex_btns, EXAMPLE_PROMPTS):
+            btn.click(fn=lambda t=full_prompt: t, inputs=None, outputs=prompt_box)
 
         def _refresh_status_and_scanner():
             hdr = _build_header_html(config, llm_manager, public_url_holder.get("url", ""), startup_state)
@@ -462,7 +610,7 @@ def create_ui(
                         _render_stage_html(
                             "Planning",
                             0.0,
-                            f"Model ready ({llm_manager.status.active_backend}, {llm_manager.status.tokens_per_second:.1f} tok/s) — enter a topic and click Generate.",
+                            f"Model ready ({llm_manager.status.active_backend}, {llm_manager.status.tokens_per_second:.1f} tok/s) — ready to generate.",
                         )
                         if not orchestrator.is_running
                         else gr.update()
@@ -486,8 +634,7 @@ def create_ui(
             )
 
         def _on_select_bundle(vid_id: str | None):
-            vpath, dl_path, sb_txt, code_txt, info = _load_bundle_details(config, vid_id)
-            return vpath, dl_path, sb_txt, code_txt, info
+            return _load_bundle_details(config, vid_id)
 
         load_selected_btn.click(
             fn=_on_select_bundle,
@@ -553,7 +700,7 @@ def create_ui(
 
         def _on_stop():
             orchestrator.cancel_current()
-            return "Cancellation requested — stopping active render/LLM step..."
+            return "Cancellation requested — stopping active step..."
 
         stop_btn.click(fn=_on_stop, inputs=None, outputs=[selected_info_md])
 
@@ -573,7 +720,7 @@ def create_ui(
                 msg = (
                     f"Model startup failed: {err}"
                     if err
-                    else f"Model backend is still initializing ({startup_state.get('phase', 'loading...')}). Check the Header status and try again in a moment."
+                    else f"Model backend is still initializing ({startup_state.get('phase', 'loading...')}). Wait until the Engine badge turns green."
                 )
                 yield (
                     gr.update(interactive=True),
@@ -647,7 +794,6 @@ def create_ui(
             )
             worker.start()
 
-            # Disable Generate button while running and stream live UI updates
             while worker.is_alive():
                 with lock:
                     st = dict(latest_state)
@@ -686,8 +832,8 @@ def create_ui(
                 )
                 vid_str = str(outcome.final_video_path)
                 info = (
-                    f"**Completed:** {outcome.manifest.get('title', 'Explainer Video')}  \n"
-                    f"**Temp Path:** `{vid_str}` ({outcome.manifest.get('duration_seconds', 0)}s)"
+                    f"**{outcome.manifest.get('title', 'Explainer Video')}**  \n"
+                    f"Saved in temp space: `{vid_str}` ({outcome.manifest.get('duration_seconds', 0)}s)"
                 )
                 yield (
                     gr.update(interactive=True),

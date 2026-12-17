@@ -66,14 +66,17 @@ class TransformersBnbBackend(LLMBackend):
 
         env = os.environ.copy()
         env.update(self.config.extra_env)
+        env["PYTHONUNBUFFERED"] = "1"
         logger.info("Starting transformers+bitsandbytes NF4 server for %s...", model_ref)
 
         with self.log_path.open("w", encoding="utf-8") as log_fh:
             self.proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
 
+        # Allow extra time if BnB fallback needs to download weights from Hugging Face
+        bnb_timeout = max(600, int(self.config.serving.get("health_timeout_seconds", 240)))
         ready = wait_for_server_ready(
             self.config.llm_base_url,
-            timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 240)),
+            timeout_seconds=bnb_timeout,
             proc=self.proc,
             log_path=self.log_path,
             log_prefix="[bnb]",
@@ -141,23 +144,48 @@ def _run_server_cli() -> None:
     max_memory["cpu"] = args.max_cpu_mem
 
     def _load(repo_id: str):
-        tok = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
-        load_kwargs = dict(
-            quantization_config=bnb_config,
+        import os as _os
+        from huggingface_hub import snapshot_download
+        from transformers import AutoConfig
+
+        _os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        print(f"[bnb] Downloading/verifying snapshot for {repo_id} (hf_transfer=1)...", flush=True)
+        local_dir = snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=["*.json", "*.safetensors", "*.py", "*.model", "*.txt", "*.tiktoken", "tokenizer*"],
+        )
+        cfg = AutoConfig.from_pretrained(local_dir, trust_remote_code=True)
+        has_quant = getattr(cfg, "quantization_config", None) is not None
+        if has_quant and isinstance(cfg.quantization_config, dict) and not torch.cuda.is_bf16_supported():
+            cfg.quantization_config["bnb_4bit_compute_dtype"] = "float16"
+
+        print(f"[bnb] Loading tokenizer and 4-bit NF4 weights from {local_dir}...", flush=True)
+        tok = AutoTokenizer.from_pretrained(local_dir, trust_remote_code=True)
+        load_kwargs: dict[str, Any] = dict(
+            config=cfg,
             device_map="auto",
             max_memory=max_memory if n_gpus > 0 else None,
             offload_folder=args.offload_dir,
-            torch_dtype=torch.float16,
+            dtype=torch.float16,
             attn_implementation="sdpa",
             trust_remote_code=True,
         )
-        try:
-            mdl = AutoModelForCausalLM.from_pretrained(repo_id, **load_kwargs)
-        except Exception:
-            if AutoModelForImageTextToText is not None:
-                mdl = AutoModelForImageTextToText.from_pretrained(repo_id, **load_kwargs)
-            else:
-                raise
+        if not has_quant:
+            load_kwargs["quantization_config"] = bnb_config
+
+        archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
+        prefer_vlm = any("ConditionalGeneration" in a or "VL" in a for a in archs)
+        if prefer_vlm and AutoModelForImageTextToText is not None:
+            mdl = AutoModelForImageTextToText.from_pretrained(local_dir, **load_kwargs)
+        else:
+            try:
+                mdl = AutoModelForCausalLM.from_pretrained(local_dir, **load_kwargs)
+            except Exception:
+                if AutoModelForImageTextToText is not None:
+                    mdl = AutoModelForImageTextToText.from_pretrained(local_dir, **load_kwargs)
+                else:
+                    raise
+        print(f"[bnb] Loaded {repo_id} successfully; starting HTTP server on :{args.port}.", flush=True)
         return tok, mdl
 
     active_model_id = args.model

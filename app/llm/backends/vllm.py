@@ -49,7 +49,10 @@ def _tail_file(path: Path, n: int = 35) -> str:
     if not path.exists():
         return ""
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return "\n".join(lines[-n:])
+    # Filter out repetitive dtype cast warnings so real traceback/error lines stay visible
+    non_cast = [ln for ln in lines if "Attempted to load weight" not in ln]
+    selected = non_cast if non_cast else lines
+    return "\n".join(selected[-n:])
 
 
 def _detect_checkpoint_quant(model_ref: str, hf_cache: Path) -> str | None:
@@ -119,7 +122,13 @@ class VLLMBackend(LLMBackend):
             )
             help_text = res.stdout + "\n" + res.stderr
             flags: set[str] = set()
-            for flag in ("--disable-custom-all-reduce", "--language-model-only", "--skip-mm-profiling"):
+            for flag in (
+                "--disable-custom-all-reduce",
+                "--language-model-only",
+                "--skip-mm-profiling",
+                "--limit-mm-per-prompt",
+                "--max-num-seqs",
+            ):
                 if flag in help_text:
                     flags.add(flag)
             return flags
@@ -208,6 +217,10 @@ class VLLMBackend(LLMBackend):
                         cmd.append("--language-model-only")
                     elif "--skip-mm-profiling" in supported_flags:
                         cmd.append("--skip-mm-profiling")
+                    if "--limit-mm-per-prompt" in supported_flags:
+                        cmd.extend(["--limit-mm-per-prompt", '{"image":0,"video":0}'])
+                if "--max-num-seqs" in supported_flags:
+                    cmd.extend(["--max-num-seqs", "4"])
                 if cpu_offload > 0:
                     cmd.extend(["--cpu-offload-gb", str(cpu_offload)])
                 if qmethod and qmethod not in {"compressed-tensors"}:
@@ -246,7 +259,7 @@ class VLLMBackend(LLMBackend):
 
                 ready = wait_for_server_ready(
                     self.config.llm_base_url,
-                    timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 240)),
+                    timeout_seconds=int(self.config.serving.get("health_timeout_seconds", 480)),
                     proc=self.proc,
                     log_path=self.log_path,
                     log_prefix="[vllm]",
@@ -269,7 +282,7 @@ class VLLMBackend(LLMBackend):
                     "compute capability" in lower_tail
                     or "marlin" in lower_tail
                     or "not supported" in lower_tail
-                    or "bfloat16" in lower_tail
+                    or ("bfloat16" in lower_tail and ("error" in lower_tail or "exception" in lower_tail))
                 ):
                     break
 

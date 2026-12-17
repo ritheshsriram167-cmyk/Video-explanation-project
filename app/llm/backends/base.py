@@ -94,7 +94,7 @@ def wait_for_server_ready(
                 log_pos = fh.tell()
             for ln in chunk.splitlines():
                 stripped = ln.strip()
-                if stripped:
+                if stripped and "Attempted to load weight" not in stripped:
                     logger.info("%s %s", log_prefix, stripped[-220:])
         except OSError:
             pass

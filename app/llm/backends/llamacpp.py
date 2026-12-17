@@ -41,6 +41,25 @@ def _find_llama_server(tools_dir: Path) -> Path | None:
     return None
 
 
+def _find_cuda_driver_lib() -> str | None:
+    candidates = [
+        "/usr/local/cuda/lib64/stubs/libcuda.so",
+        "/usr/local/cuda-13.0/lib64/stubs/libcuda.so",
+        "/usr/local/cuda-12/lib64/stubs/libcuda.so",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib64/libcuda.so",
+        "/usr/lib64/libcuda.so.1",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            return path
+    for hit in Path("/usr/local").glob("cuda*/lib64/stubs/libcuda.so"):
+        if hit.exists():
+            return str(hit)
+    return None
+
+
 def _ensure_llama_server(tools_dir: Path) -> Path:
     """Locate, download prebuilt CUDA tarball, or compile llama-server in temp tools/."""
     existing = _find_llama_server(tools_dir)
@@ -50,27 +69,37 @@ def _ensure_llama_server(tools_dir: Path) -> Path:
     llama_dir = tools_dir / "llama.cpp"
     llama_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Try downloading official ggml-org/llama.cpp Ubuntu CUDA tarball
+    # 1. Try downloading official ggml-org/llama.cpp Ubuntu CUDA tarball (skip cudart-only archives)
     try:
         with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-            rel = client.get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+            rel = client.get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8")
             if rel.status_code == 200:
-                assets = rel.json().get("assets", [])
+                releases = rel.json()
+                if isinstance(releases, dict):
+                    releases = [releases]
                 cuda_asset = None
-                for a in assets:
-                    name = str(a.get("name", "")).lower()
-                    if (
-                        ("ubuntu" in name or "linux" in name)
-                        and "cuda" in name
-                        and ("x64" in name or "x86_64" in name)
-                        and (name.endswith(".tar.gz") or name.endswith(".tgz"))
-                    ):
-                        cuda_asset = a.get("browser_download_url")
+                cudart_asset = None
+                for release in releases:
+                    assets = release.get("assets", [])
+                    for a in assets:
+                        name = str(a.get("name", "")).lower()
+                        if (
+                            ("ubuntu" in name or "linux" in name)
+                            and "cuda" in name
+                            and ("x64" in name or "x86_64" in name)
+                            and (name.endswith(".tar.gz") or name.endswith(".tgz"))
+                        ):
+                            if name.startswith("cudart-"):
+                                if cudart_asset is None:
+                                    cudart_asset = a.get("browser_download_url")
+                            elif cuda_asset is None:
+                                cuda_asset = a.get("browser_download_url")
+                    if cuda_asset:
                         break
-                if cuda_asset:
-                    tar_path = tools_dir / "llama-cuda.tar.gz"
-                    logger.info("Downloading prebuilt llama.cpp CUDA release: %s", cuda_asset)
-                    with client.stream("GET", cuda_asset, timeout=180.0) as dl:
+                for url_idx, dl_url in enumerate([u for u in (cuda_asset, cudart_asset) if u]):
+                    tar_path = tools_dir / f"llama-cuda-{url_idx}.tar.gz"
+                    logger.info("Downloading prebuilt llama.cpp CUDA release: %s", dl_url)
+                    with client.stream("GET", dl_url, timeout=180.0) as dl:
                         dl.raise_for_status()
                         with tar_path.open("wb") as out_fh:
                             for chunk in dl.iter_bytes(chunk_size=1024 * 1024):
@@ -78,13 +107,16 @@ def _ensure_llama_server(tools_dir: Path) -> Path:
                     with tarfile.open(tar_path, "r:gz") as tf:
                         tf.extractall(llama_dir)
                     tar_path.unlink(missing_ok=True)
-                    found = _find_llama_server(tools_dir)
-                    if found:
-                        return found
+                for exe in llama_dir.rglob("llama-*"):
+                    if exe.is_file():
+                        os.chmod(exe, 0o755)
+                found = _find_llama_server(tools_dir)
+                if found:
+                    return found
     except Exception as exc:
         logger.warning("Prebuilt llama.cpp CUDA download failed (%s); trying source build.", exc)
 
-    # 2. Fallback: compile llama.cpp with CUDA SM 7.5 inside temp tools/
+    # 2. Fallback: compile llama.cpp with CUDA SM 7.5 inside temp tools/ (passing CUDA driver stub)
     src_dir = tools_dir / "llama.cpp-src"
     if not src_dir.exists():
         subprocess.run(
@@ -93,24 +125,39 @@ def _ensure_llama_server(tools_dir: Path) -> Path:
             timeout=300,
         )
     build_dir = src_dir / "build"
-    subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(src_dir),
-            "-B",
-            str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DGGML_CUDA=ON",
-            "-DCMAKE_CUDA_ARCHITECTURES=75",
-            "-DLLAMA_CURL=OFF",
-        ],
-        check=True,
-        timeout=300,
-    )
+    cmake_env = os.environ.copy()
+    stubs_dirs = [str(p) for p in Path("/usr/local").glob("cuda*/lib64/stubs") if p.is_dir()]
+    if stubs_dirs:
+        cmake_env["LIBRARY_PATH"] = ":".join(stubs_dirs + [cmake_env.get("LIBRARY_PATH", "")]).rstrip(":")
+
+    cmake_cmd = [
+        "cmake",
+        "-S",
+        str(src_dir),
+        "-B",
+        str(build_dir),
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_CUDA=ON",
+        "-DCMAKE_CUDA_ARCHITECTURES=75",
+        "-DLLAMA_CURL=OFF",
+    ]
+    driver_lib = _find_cuda_driver_lib()
+    if driver_lib:
+        cmake_cmd.append(f"-DCUDA_cuda_driver_LIBRARY={driver_lib}")
+    if stubs_dirs:
+        flag_str = " ".join(f"-L{d}" for d in stubs_dirs)
+        cmake_cmd.extend(
+            [
+                f"-DCMAKE_EXE_LINKER_FLAGS={flag_str}",
+                f"-DCMAKE_SHARED_LINKER_FLAGS={flag_str}",
+            ]
+        )
+
+    subprocess.run(cmake_cmd, env=cmake_env, check=True, timeout=300)
     jobs = str(min(os.cpu_count() or 4, 4))
     subprocess.run(
         ["cmake", "--build", str(build_dir), "--target", "llama-server", "-j", jobs],
+        env=cmake_env,
         check=True,
         timeout=900,
     )
@@ -283,9 +330,13 @@ class LlamaCppBackend(LLMBackend):
 
             env = os.environ.copy()
             env.update(self.config.extra_env)
-            # Ensure shared libs extracted alongside llama-server are discoverable
-            bin_dir = str(server_bin.parent)
-            env["LD_LIBRARY_PATH"] = f"{bin_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+            # Ensure shared libs extracted anywhere under llama.cpp are discoverable
+            lib_dirs = {str(server_bin.parent)}
+            llama_root = self.config.paths.tools / "llama.cpp"
+            if llama_root.exists():
+                for so in llama_root.rglob("*.so*"):
+                    lib_dirs.add(str(so.parent))
+            env["LD_LIBRARY_PATH"] = ":".join(sorted(lib_dirs) + [env.get("LD_LIBRARY_PATH", "")]).rstrip(":")
 
             logger.info("Starting llama-server (ngl=%s, split=%s, model=%s)...", ngl, tensor_split, model_path.name)
             with self.log_path.open("w", encoding="utf-8") as log_fh:

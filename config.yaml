@@ -93,7 +93,7 @@ serving:
     compute_dtype: "float16"
     quant_type: "nf4"
     double_quant: true
-  health_timeout_seconds: 240
+  health_timeout_seconds: 480
   request_timeout_seconds: 240
 
 pipeline:
