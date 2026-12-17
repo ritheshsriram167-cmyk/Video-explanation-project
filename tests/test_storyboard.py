@@ -14,10 +14,19 @@ from app.llm.client import strip_thinking_tags
 from app.pipeline.planner import Storyboard, extract_json_block
 from app.storage import (
     create_job_dirs,
+    create_library_zip,
     delete_video_bundle,
     enforce_retention,
+    format_resource_scan_markdown,
     format_temp_space_markdown,
+    list_unfinished_projects,
     list_video_bundles,
+    load_project_bundle,
+    load_project_checkpoint,
+    record_video_download,
+    resolve_video_bundle_id,
+    save_project_checkpoint,
+    scan_runtime_resources,
     scan_temp_space,
 )
 
@@ -86,11 +95,33 @@ def test_temp_storage_scanner_and_retention(tmp_path: Path, monkeypatch: pytest.
 
     bundles = list_video_bundles(cfg.paths)
     assert len(bundles) == 3
+    assert all(b["generated"] and not b["downloaded"] for b in bundles)
+
+    # Create simulated downloaded assets in tools & record individual + ZIP downloads
+    (cfg.paths.tools / "kokoro").mkdir(parents=True, exist_ok=True)
+    (cfg.paths.tools / "kokoro" / "kokoro-v1.0.onnx").write_bytes(b"onnx")
+    (cfg.paths.tools / "cloudflared").write_bytes(b"cfbin")
+
+    first_id_before = bundles[0]["id"]
+    assert resolve_video_bundle_id(cfg.paths, str(cfg.paths.videos / first_id_before / "final.mp4")) == first_id_before
+    assert resolve_video_bundle_id(cfg.paths, "../outside") == ""
+    assert record_video_download(cfg.paths, first_id_before, via="direct_mp4")
 
     report = scan_temp_space(cfg.paths)
     assert report.videos_count == 3
-    md = format_temp_space_markdown(report)
-    assert "Storage Scanner" in md
+    assert report.downloaded_videos_count == 1
+    assert report.pending_videos_count == 2
+    assert any("kokoro-v1.0.onnx" in item for item in report.downloaded_tools)
+    assert any("cloudflared" in item for item in report.downloaded_tools)
+
+    zip_path = create_library_zip(cfg.paths)
+    assert zip_path is not None and zip_path.exists()
+    report_after_zip = scan_temp_space(cfg.paths)
+    assert report_after_zip.downloaded_videos_count == 3
+    assert len(report_after_zip.zip_exports) == 1
+    md = format_temp_space_markdown(report_after_zip)
+    assert "Storage & Downloads Scanner" in md
+    assert "Exported Library ZIP Downloads" in md
     assert str(cfg.paths.videos) in md
 
     removed = enforce_retention(cfg.paths, max_videos=2, max_storage_gb=6.0)
@@ -100,3 +131,39 @@ def test_temp_storage_scanner_and_retention(tmp_path: Path, monkeypatch: pytest.
     first_id = list_video_bundles(cfg.paths)[0]["id"]
     assert delete_video_bundle(cfg.paths, first_id)
     assert len(list_video_bundles(cfg.paths)) == 1
+
+    # Verify unfinished project checkpoint scanner + resource scanner
+    pend_id, pend_dir, _ = create_job_dirs(cfg.paths, "Unfinished Optics Topic")
+    (pend_dir / "prompt.txt").write_text("Explain lens refraction", encoding="utf-8")
+    (pend_dir / "storyboard.json").write_text(
+        json.dumps({"title": "Lens Refraction", "scenes": [_sample_scene(1), _sample_scene(2), _sample_scene(3), _sample_scene(4)]}),
+        encoding="utf-8",
+    )
+    (pend_dir / "scenes" / "scene_01.py").write_text("from manim import *\nclass Scene1(Scene):\n    def construct(self):\n        pass\n", encoding="utf-8")
+    save_project_checkpoint(
+        pend_dir,
+        {
+            "job_id": pend_id,
+            "prompt": "Explain lens refraction",
+            "status": "stopped",
+            "stage": "Writing",
+            "progress": 0.35,
+            "completed_steps": {"storyboard": True, "verified_scenes": [1]},
+        },
+    )
+    loaded_ckpt = load_project_checkpoint(pend_dir)
+    assert loaded_ckpt and loaded_ckpt["status"] == "stopped"
+    unfinished = list_unfinished_projects(cfg.paths)
+    assert len(unfinished) == 1
+    assert unfinished[0]["id"] == pend_id
+    assert unfinished[0]["verified_scenes"] == [1]
+    assert unfinished[0]["total_scenes"] == 4
+
+    bundle = load_project_bundle(cfg.paths, pend_id)
+    assert bundle and bundle["completed"] is False and 1 in bundle["scene_codes"]
+
+    res = scan_runtime_resources(cfg.paths, llm_port=18999, mock_llm=True)
+    assert res["completed_count"] == 1
+    assert res["unfinished_count"] == 1
+    res_md = format_resource_scan_markdown(res)
+    assert "Environment & Resume Resource Scan" in res_md

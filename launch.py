@@ -356,24 +356,50 @@ def main() -> None:
     from app.config import load_config
     from app.llm.manager import LLMManager
     from app.pipeline.orchestrator import ExplainerOrchestrator
+    from app.storage import format_resource_scan_markdown, scan_runtime_resources
     from app.ui import create_ui
 
     config = load_config()
     llm_manager = LLMManager(config)
     orchestrator = ExplainerOrchestrator(config, llm_manager)
     public_url_holder = {"url": ""}
-    startup_state: dict[str, Any] = {"ready": False, "phase": "Downloading model & initializing", "error": ""}
+
+    initial_scan = scan_runtime_resources(
+        config.paths,
+        llm_port=config.llm_port,
+        mock_llm=mock_flag,
+        active_job_id=orchestrator.get_snapshot().job_id if orchestrator.is_running else "",
+    )
+    logger.info("=== Startup Resource & Project Scan ===\n%s", format_resource_scan_markdown(initial_scan))
+    if initial_scan.get("unfinished_count", 0) > 0:
+        for proj in initial_scan["unfinished_projects"]:
+            logger.info(
+                "Unfinished project ready to continue: %s | status=%s | stage=%s (%d%%) | scenes=%d/%d",
+                proj["id"],
+                proj["status"],
+                proj["stage"],
+                int(proj["progress"] * 100),
+                len(proj["verified_scenes"]),
+                proj["total_scenes"],
+            )
+
+    startup_state: dict[str, Any] = {
+        "ready": False,
+        "phase": "Checking running model & resources...",
+        "error": "",
+        "resources_md": format_resource_scan_markdown(initial_scan),
+    }
 
     def _finish_backend_and_selftest() -> None:
         try:
-            if dl_thread is not None:
+            if dl_thread is not None and not initial_scan.get("llm_running", False):
                 startup_state["phase"] = "Waiting for model download to finish..."
                 logger.info("Waiting for background model download to finish...")
                 dl_thread.join()
                 if dl_errors:
                     logger.warning("Background download notice: %s (serving backend will retry/fallback).", dl_errors[0])
 
-            startup_state["phase"] = "Starting LLM server & running health check..."
+            startup_state["phase"] = "Verifying/starting LLM server & health check..."
             logger.info("=== Step 4 & 5: Starting LLM Backend & Health Check ===")
             status = llm_manager.start()
             logger.info(
@@ -383,14 +409,27 @@ def main() -> None:
                 status.tokens_per_second,
             )
 
+            selftest_marker = config.paths.namespace_root / ".selftest_ok"
+            tools_ok = bool(shutil.which("ffmpeg")) and (sys.platform != "linux" or bool(shutil.which("dvisvgm")))
             if not args.skip_selftest:
-                startup_state["phase"] = "Running Manim self-test render..."
-                logger.info("=== Step 6: Running Standalone Manim Self-Test Render ===")
-                from tests.selftest_render import run_selftest
+                if selftest_marker.exists() and tools_ok:
+                    logger.info("=== Step 6: Self-test already verified (%s) & tools ready; skipping re-render ===", selftest_marker)
+                else:
+                    startup_state["phase"] = "Running Manim self-test render..."
+                    logger.info("=== Step 6: Running Standalone Manim Self-Test Render ===")
+                    from tests.selftest_render import run_selftest
 
-                out_mp4 = run_selftest(config.paths.scratch)
-                logger.info("Manim self-test passed: %s", out_mp4)
+                    out_mp4 = run_selftest(config.paths.scratch)
+                    selftest_marker.write_text("ok\n", encoding="utf-8")
+                    logger.info("Manim self-test passed: %s", out_mp4)
 
+            refreshed_scan = scan_runtime_resources(
+                config.paths,
+                llm_port=config.llm_port,
+                mock_llm=mock_flag,
+                active_job_id=orchestrator.get_snapshot().job_id if orchestrator.is_running else "",
+            )
+            startup_state["resources_md"] = format_resource_scan_markdown(refreshed_scan)
             startup_state["phase"] = f"Ready ({status.active_backend}, {status.tokens_per_second:.1f} tok/s)"
             startup_state["ready"] = True
             logger.info("=== All Systems Ready (%s) | UI Port=%s | LLM Port=%s ===", startup_state["phase"], config.ui_port, config.llm_port)
